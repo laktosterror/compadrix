@@ -1,0 +1,35 @@
+[package]
+name = "compadrix-daemon"
+description = "The compadrix daemon: substituter, publisher and lighthouse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+compadrix-core.workspace = true
+compadrix-crypto.workspace = true
+compadrix-store.workspace = true
+compadrix-net.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+axum.workspace = true
+listenfd.workspace = true
+sd-notify.workspace = true
+iroh-relay.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+ed25519-dalek.workspace = true
+data-encoding.workspace = true
+rcgen = "0.14.12"

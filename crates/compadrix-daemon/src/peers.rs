@@ -1,0 +1,617 @@
+//! The other nodes, what their publishers have built, and who can serve it.
+//!
+//! Every node may hold any published path, so every trusted node is asked
+//! what it offers. Manifests are signed by the publisher that built them; a
+//! node that merely passes one on does not need to be trusted for it.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
+
+use compadrix_core::{Manifest, ManifestEntry, NodeIdentity, StoreHash, wire::Announcement};
+use compadrix_net::{NarReader, NetError, Node, PeerConn, verify_announcement};
+use tokio::sync::{Mutex, Semaphore};
+use tracing::{debug, error, info, warn};
+
+use crate::{activity::Guarded, publisher::name_matches};
+
+/// How long a fetched index is considered fresh.
+const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long to leave an unreachable node alone.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long to wait before re-checking a lighthouse that failed its proof.
+const LIGHTHOUSE_RETRY: Duration = Duration::from_secs(300);
+/// Budget for contacting one node during a refresh.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Another trusted node.
+#[derive(Debug, Clone)]
+pub struct PeerSpec {
+    pub name: String,
+    pub identity: NodeIdentity,
+    pub addrs: Vec<SocketAddr>,
+    /// Package name patterns accepted when built and signed by this node.
+    /// Empty: nothing this node builds is accepted. `*` accepts everything.
+    pub accept: Vec<String>,
+}
+
+/// A lighthouse this node may dial peers through.
+#[derive(Debug, Clone)]
+pub struct LighthouseSpec {
+    pub name: String,
+    pub url: String,
+    /// Pinned identity; `None` means the lighthouse is used unverified.
+    pub key: Option<NodeIdentity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerSettings {
+    /// Concurrent NAR downloads.
+    pub max_downloads: usize,
+    /// Where to remember publishers' manifests and the highest version seen.
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for PeerSettings {
+    fn default() -> Self {
+        Self {
+            max_downloads: 4,
+            state_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NodeStatus {
+    pub name: String,
+    pub connected: bool,
+    /// Store paths this node offered at the last refresh.
+    pub offers: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PublisherStatus {
+    pub name: String,
+    pub manifest_version: u64,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LighthouseStatus {
+    pub name: String,
+    pub url: String,
+    /// `verified`, `unverified` (no key pinned), `pending`, `unreachable`
+    /// or `rejected`.
+    pub state: &'static str,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    pub nodes: Vec<NodeStatus>,
+    pub publishers: Vec<PublisherStatus>,
+    pub lighthouses: Vec<LighthouseStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// No key pinned.
+    Unpinned,
+    Pending,
+    Verified,
+    Unreachable,
+    /// Reachable, but it is not the lighthouse we pinned.
+    Rejected,
+}
+
+/// The newest verified manifest of one publisher.
+#[derive(Debug, Clone)]
+pub struct Known {
+    /// As received, with `have` cleared; can be passed on verbatim.
+    pub announcement: Announcement,
+    pub manifest: Arc<Manifest>,
+}
+
+type KnownMap = HashMap<NodeIdentity, Known>;
+
+#[derive(Debug, Default)]
+struct Index {
+    /// Entry and the nodes that can serve it, in preference order.
+    entries: HashMap<StoreHash, (Arc<ManifestEntry>, Vec<NodeIdentity>)>,
+    offers: HashMap<NodeIdentity, usize>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    conns: HashMap<NodeIdentity, PeerConn>,
+    failed_until: HashMap<NodeIdentity, Instant>,
+    refreshed: Option<Instant>,
+    /// Highest manifest version ever accepted per publisher (persisted).
+    seen: HashMap<String, u64>,
+    proofs: Vec<(Proof, Option<Instant>)>,
+}
+
+#[derive(Debug)]
+pub struct Peers {
+    node: Node,
+    me: NodeIdentity,
+    peers: Vec<PeerSpec>,
+    lighthouses: Vec<LighthouseSpec>,
+    settings: PeerSettings,
+    downloads: Arc<Semaphore>,
+    state: Mutex<State>,
+    index: RwLock<Arc<Index>>,
+    known: RwLock<Arc<KnownMap>>,
+}
+
+fn known_file(dir: &std::path::Path, publisher: &NodeIdentity) -> PathBuf {
+    dir.join("known").join(format!("{publisher}.bin"))
+}
+
+impl Peers {
+    /// `peers` must not include this node itself.
+    #[must_use]
+    pub fn new(
+        node: Node,
+        peers: Vec<PeerSpec>,
+        lighthouses: Vec<LighthouseSpec>,
+        settings: PeerSettings,
+    ) -> Self {
+        let seen = settings
+            .state_dir
+            .as_ref()
+            .and_then(|d| std::fs::read(d.join("seen-versions.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let proofs = lighthouses
+            .iter()
+            .map(|l| {
+                (
+                    if l.key.is_some() {
+                        Proof::Pending
+                    } else {
+                        Proof::Unpinned
+                    },
+                    None,
+                )
+            })
+            .collect();
+        // Until a pinned lighthouse has proven itself, do not dial through it.
+        for lighthouse in lighthouses.iter().filter(|l| l.key.is_some()) {
+            node.set_relay_trusted(&lighthouse.url, false);
+        }
+        let this = Self {
+            downloads: Arc::new(Semaphore::new(settings.max_downloads.max(1))),
+            me: node.identity(),
+            node,
+            peers,
+            lighthouses,
+            settings,
+            state: Mutex::new(State {
+                seen,
+                proofs,
+                ..State::default()
+            }),
+            index: RwLock::default(),
+            known: RwLock::default(),
+        };
+        this.load_known();
+        this
+    }
+
+    fn index(&self) -> Arc<Index> {
+        self.index.read().map(|i| i.clone()).unwrap_or_default()
+    }
+
+    /// The newest verified manifest of every publisher this node knows.
+    /// These can be passed on to other nodes.
+    #[must_use]
+    pub fn known(&self) -> Arc<KnownMap> {
+        self.known.read().map(|k| k.clone()).unwrap_or_default()
+    }
+
+    fn accepts_from(&self, publisher: &NodeIdentity) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.identity == *publisher && !p.accept.is_empty())
+    }
+
+    /// Restore manifests remembered from earlier runs, so this node can
+    /// re-share right after starting. Files of nodes that are no longer
+    /// trusted publishers are removed.
+    fn load_known(&self) {
+        let Some(dir) = self.settings.state_dir.as_ref().map(|d| d.join("known")) else {
+            return;
+        };
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut known = KnownMap::new();
+        for file in files.flatten() {
+            let loaded = std::fs::read(file.path())
+                .ok()
+                .and_then(|bytes| postcard::from_bytes::<Announcement>(&bytes).ok())
+                .filter(|a| self.accepts_from(&a.publisher))
+                .and_then(|a| verify_announcement(&a).ok().map(|m| (a, m)));
+            match loaded {
+                Some((announcement, manifest)) => {
+                    known.insert(
+                        announcement.publisher,
+                        Known {
+                            announcement,
+                            manifest: Arc::new(manifest),
+                        },
+                    );
+                }
+                None => {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+        if let Ok(mut slot) = self.known.write() {
+            *slot = Arc::new(known);
+        }
+    }
+
+    fn persist(&self, known: &Known, seen: &HashMap<String, u64>) {
+        let Some(dir) = &self.settings.state_dir else {
+            return;
+        };
+        let write = || -> std::io::Result<()> {
+            let file = known_file(dir, &known.announcement.publisher);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let bytes = postcard::to_stdvec(&known.announcement).map_err(std::io::Error::other)?;
+            std::fs::write(file.with_extension("tmp"), bytes)?;
+            std::fs::rename(file.with_extension("tmp"), &file)?;
+            let seen_file = dir.join("seen-versions.json");
+            std::fs::write(seen_file.with_extension("tmp"), serde_json::to_vec(seen)?)?;
+            std::fs::rename(seen_file.with_extension("tmp"), seen_file)
+        };
+        if let Err(e) = write() {
+            warn!(error = %e, "could not save a publisher manifest; it will be fetched again after a restart");
+        }
+    }
+
+    /// Ask pinned lighthouses to prove their identity (once, with retries
+    /// for failures).
+    async fn check_lighthouses(&self, state: &mut State) {
+        for (i, lighthouse) in self.lighthouses.iter().enumerate() {
+            let Some(key) = &lighthouse.key else { continue };
+            let (proof, retry_at) = state.proofs[i];
+            let due = match proof {
+                Proof::Pending => true,
+                Proof::Unreachable | Proof::Rejected => {
+                    retry_at.is_none_or(|t| t <= Instant::now())
+                }
+                Proof::Verified | Proof::Unpinned => false,
+            };
+            if !due {
+                continue;
+            }
+            let outcome = match self.node.verify_lighthouse(&lighthouse.url, key).await {
+                Ok(()) => {
+                    info!(lighthouse = %lighthouse.name, "lighthouse proved its identity");
+                    Proof::Verified
+                }
+                Err(e @ (NetError::Untrusted | NetError::Handshake(_))) => {
+                    if proof != Proof::Rejected {
+                        error!(lighthouse = %lighthouse.name, error = %e,
+                            "lighthouse failed its identity check and will not be used");
+                    }
+                    Proof::Rejected
+                }
+                Err(e) => {
+                    // Say so once, not on every retry.
+                    if proof != Proof::Unreachable {
+                        warn!(lighthouse = %lighthouse.name, error = %e,
+                            "lighthouse is unreachable; nodes outside the local network cannot be reached");
+                    }
+                    Proof::Unreachable
+                }
+            };
+            self.node
+                .set_relay_trusted(&lighthouse.url, outcome == Proof::Verified);
+            let retry = match outcome {
+                Proof::Unreachable => Some(Instant::now() + RETRY_AFTER),
+                Proof::Rejected => Some(Instant::now() + LIGHTHOUSE_RETRY),
+                _ => None,
+            };
+            state.proofs[i] = (outcome, retry);
+        }
+    }
+
+    async fn conn(&self, state: &mut State, spec: &PeerSpec) -> Result<PeerConn, NetError> {
+        if let Some(conn) = state.conns.get(&spec.identity).filter(|c| c.is_alive()) {
+            return Ok(conn.clone());
+        }
+        let conn = self.node.connect(&spec.identity, &spec.addrs, true).await?;
+        state.conns.insert(spec.identity, conn.clone());
+        Ok(conn)
+    }
+
+    /// Take in one announcement from `from`. Returns the hashes that node
+    /// offers, if the announcement is acceptable.
+    fn absorb(
+        &self,
+        from: &PeerSpec,
+        announcement: Announcement,
+        known: &mut KnownMap,
+        seen: &mut HashMap<String, u64>,
+    ) -> Option<Vec<StoreHash>> {
+        let publisher = announcement.publisher;
+        if publisher == self.me {
+            // Someone re-sharing our own builds; nothing to learn.
+            return None;
+        }
+        if !self.accepts_from(&publisher) {
+            debug!(from = %from.name, "ignored builds signed by a node nothing is accepted from");
+            return None;
+        }
+        // Unchanged manifests need no second signature check.
+        if known
+            .get(&publisher)
+            .is_some_and(|k| k.announcement.manifest == announcement.manifest)
+        {
+            return Some(announcement.have);
+        }
+        let manifest = match verify_announcement(&announcement) {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                warn!(from = %from.name, error = %e, "ignored a manifest with an invalid signature");
+                return None;
+            }
+        };
+        let key = publisher.to_string();
+        let highest = seen.get(&key).copied().unwrap_or(0);
+        if manifest.version < highest {
+            // An older manifest (a slow re-sharer, or a replay). Never adopt
+            // it, but the node may still hold paths the current one lists.
+            debug!(from = %from.name, got = manifest.version, highest, "kept the newer manifest already known");
+            return Some(announcement.have);
+        }
+        if manifest.version > highest || !known.contains_key(&publisher) {
+            let publisher_name = self
+                .peers
+                .iter()
+                .find(|p| p.identity == publisher)
+                .map_or("?", |p| p.name.as_str());
+            info!(publisher = %publisher_name, paths = manifest.entries.len(), via = %from.name,
+                "learned what a publisher shares");
+            seen.insert(key, manifest.version);
+            let have = announcement.have.clone();
+            let entry = Known {
+                announcement: Announcement {
+                    have: Vec::new(),
+                    ..announcement
+                },
+                manifest: Arc::new(manifest),
+            };
+            self.persist(&entry, seen);
+            known.insert(publisher, entry);
+            return Some(have);
+        }
+        Some(announcement.have)
+    }
+
+    /// Ask every node what it offers, if the index is stale. Concurrent
+    /// callers share one refresh.
+    async fn refresh(&self) {
+        let mut state = self.state.lock().await;
+        if state.refreshed.is_some_and(|t| t.elapsed() < INDEX_TTL) {
+            return;
+        }
+        self.check_lighthouses(&mut state).await;
+        let now = Instant::now();
+        let mut known = (*self.known()).clone();
+        let mut seen = std::mem::take(&mut state.seen);
+        // Which node offers which hashes, in configuration order.
+        let mut offers: Vec<(NodeIdentity, Vec<StoreHash>)> = Vec::new();
+
+        for spec in &self.peers {
+            if state
+                .failed_until
+                .get(&spec.identity)
+                .is_some_and(|t| *t > now)
+            {
+                continue;
+            }
+            let fetch = async {
+                let conn = self.conn(&mut state, spec).await?;
+                conn.announcements().await
+            };
+            let result = match tokio::time::timeout(REFRESH_TIMEOUT, fetch).await {
+                Ok(r) => r,
+                Err(_) => Err(NetError::Timeout("node refresh")),
+            };
+            match result {
+                Ok(announcements) => {
+                    if state.failed_until.remove(&spec.identity).is_some() {
+                        info!(node = %spec.name, "node is reachable again");
+                    }
+                    let mut have = Vec::new();
+                    for announcement in announcements {
+                        if let Some(h) = self.absorb(spec, announcement, &mut known, &mut seen) {
+                            have.extend(h);
+                        }
+                    }
+                    offers.push((spec.identity, have));
+                }
+                Err(e) => {
+                    state.conns.remove(&spec.identity);
+                    // Say so once, not on every retry.
+                    if state
+                        .failed_until
+                        .insert(spec.identity, now + RETRY_AFTER)
+                        .is_none()
+                    {
+                        info!(node = %spec.name, error = %e, "node is unreachable");
+                    } else {
+                        debug!(node = %spec.name, error = %e, "node is still unreachable");
+                    }
+                }
+            }
+        }
+        state.seen = seen;
+
+        let mut index = Index::default();
+        for (peer, have) in &offers {
+            index.offers.insert(*peer, have.len());
+        }
+        let accepted = known.iter().flat_map(|(publisher, k)| {
+            // Only the packages this node accepts from that publisher,
+            // strictly by name: a path is not let in for being a dependency.
+            let accept = self
+                .peers
+                .iter()
+                .find(|p| p.identity == *publisher)
+                .map_or(&[][..], |p| p.accept.as_slice());
+            k.manifest
+                .entries
+                .iter()
+                .filter(move |e| name_matches(e.path.name(), accept))
+        });
+        for entry in accepted {
+            let hash = entry.path.hash();
+            let sources: Vec<NodeIdentity> = offers
+                .iter()
+                .filter(|(_, have)| have.contains(&hash))
+                .map(|(peer, _)| *peer)
+                .collect();
+            // A path nobody reachable holds is, right now, not available.
+            if !sources.is_empty() {
+                index
+                    .entries
+                    .entry(hash)
+                    .or_insert((Arc::new(entry.clone()), sources));
+            }
+        }
+
+        if let Ok(mut slot) = self.known.write() {
+            *slot = Arc::new(known);
+        }
+        if let Ok(mut slot) = self.index.write() {
+            *slot = Arc::new(index);
+        }
+        state.refreshed = Some(Instant::now());
+    }
+
+    /// Find the verified manifest entry for a store hash that some
+    /// reachable node can serve.
+    pub async fn lookup(&self, hash: StoreHash) -> Option<Arc<ManifestEntry>> {
+        self.refresh().await;
+        self.index()
+            .entries
+            .get(&hash)
+            .map(|(entry, _)| entry.clone())
+    }
+
+    /// Open the NAR stream for a store hash from any node that offers it.
+    pub async fn open_nar(&self, hash: StoreHash) -> Result<Option<(u64, NarReader)>, NetError> {
+        self.refresh().await;
+        let Some((entry, sources)) = self.index().entries.get(&hash).cloned() else {
+            return Ok(None);
+        };
+        let permit = self
+            .downloads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| NetError::Stream("download pool closed".into()))?;
+
+        let mut last_error = None;
+        for source in sources {
+            let Some(spec) = self.peers.iter().find(|s| s.identity == source) else {
+                continue;
+            };
+            let attempt = async {
+                let conn = {
+                    let mut state = self.state.lock().await;
+                    self.conn(&mut state, spec).await?
+                };
+                conn.nar(hash).await
+            };
+            match attempt.await {
+                // Never read more than the signed manifest promised.
+                Ok(Some((size, reader))) if size == entry.nar_size => {
+                    info!(path = %entry.path.name(), from = %spec.name, bytes = size, "fetching");
+                    return Ok(Some((size, Box::pin(Guarded::new(reader, permit)))));
+                }
+                Ok(Some((size, _))) => {
+                    warn!(node = %spec.name, size, expected = entry.nar_size,
+                        "node offered a path with the wrong size; trying another");
+                }
+                Ok(None) => debug!(node = %spec.name, %hash, "node no longer has the path"),
+                Err(e) => {
+                    debug!(node = %spec.name, error = %e, "could not fetch from this node; trying another");
+                    last_error = Some(e);
+                }
+            }
+        }
+        last_error.map_or(Ok(None), Err)
+    }
+
+    pub async fn status(&self) -> Status {
+        self.refresh().await;
+        let index = self.index();
+        let known = self.known();
+        let state = self.state.lock().await;
+        let name_of = |id: &NodeIdentity| {
+            self.peers
+                .iter()
+                .find(|p| p.identity == *id)
+                .map_or_else(String::new, |p| p.name.clone())
+        };
+        Status {
+            nodes: self
+                .peers
+                .iter()
+                .map(|spec| NodeStatus {
+                    name: spec.name.clone(),
+                    connected: state
+                        .conns
+                        .get(&spec.identity)
+                        .is_some_and(PeerConn::is_alive),
+                    offers: index.offers.get(&spec.identity).copied().unwrap_or(0),
+                })
+                .collect(),
+            publishers: known
+                .iter()
+                .map(|(id, k)| PublisherStatus {
+                    name: name_of(id),
+                    manifest_version: k.manifest.version,
+                    entries: k.manifest.entries.len(),
+                })
+                .collect(),
+            lighthouses: self
+                .lighthouses
+                .iter()
+                .zip(&state.proofs)
+                .map(|(l, (proof, _))| LighthouseStatus {
+                    name: l.name.clone(),
+                    url: l.url.clone(),
+                    state: match proof {
+                        Proof::Unpinned => "unverified",
+                        Proof::Pending => "pending",
+                        Proof::Verified => "verified",
+                        Proof::Unreachable => "unreachable",
+                        Proof::Rejected => "rejected",
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    /// Drop all peer connections.
+    pub async fn close(&self) {
+        let mut state = self.state.lock().await;
+        for conn in state.conns.values() {
+            conn.close();
+        }
+        state.conns.clear();
+    }
+}

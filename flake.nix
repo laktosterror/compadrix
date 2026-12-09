@@ -1,0 +1,75 @@
+{
+  description = "compadrix — a peer-to-peer Nix binary cache for your own packages";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.crane.url = "github:ipetkov/crane";
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      crane,
+    }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      build = pkgs: pkgs.callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        let
+          built = build pkgs;
+        in
+        {
+          compadrix = built.package;
+          default = built.package;
+          # The compiled dependencies. Publishing these with compadrix
+          # itself lets other machines skip compiling them.
+          compadrix-deps = built.cargoArtifacts;
+        }
+      );
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          built = build pkgs;
+        in
+        {
+          compadrix = built.package;
+          inherit (built) tests clippy;
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # Needs KVM to run in reasonable time.
+          vm = import ./nix/vm-test.nix { inherit self pkgs; };
+        }
+      );
+
+      nixosModules = rec {
+        compadrix = import ./nix/module.nix self;
+        default = compadrix;
+      };
+
+      darwinModules = rec {
+        compadrix = import ./nix/darwin-module.nix self;
+        default = compadrix;
+      };
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.compadrix ];
+          packages = with pkgs; [
+            clippy
+            rustfmt
+            rust-analyzer
+          ];
+        };
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+    };
+}

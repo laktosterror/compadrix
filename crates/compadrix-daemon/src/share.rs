@@ -1,0 +1,148 @@
+//! What this node serves to its peers: its own builds (if it publishes) and
+//! any other publisher's paths it holds in its store.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use compadrix_core::{NodeIdentity, StoreHash, StorePath, wire::Announcement};
+use compadrix_net::{Handler, NarReader};
+use compadrix_store::Store;
+use tracing::{debug, info, warn};
+
+use crate::{
+    activity::{Activity, Guarded},
+    peers::Peers,
+    publisher::Publisher,
+};
+
+/// How long the answer to "which of these paths do I hold" is reused.
+const HAVE_TTL: Duration = Duration::from_secs(30);
+
+type HaveCache = HashMap<NodeIdentity, (u64, Instant, Vec<StoreHash>)>;
+
+pub struct Sharing<S> {
+    publisher: Option<Arc<Publisher<S>>>,
+    peers: Arc<Peers>,
+    store: Arc<S>,
+    activity: Activity,
+    /// Per publisher: manifest version, when checked, hashes held.
+    have: Mutex<HaveCache>,
+}
+
+impl<S> std::fmt::Debug for Sharing<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sharing").finish_non_exhaustive()
+    }
+}
+
+impl<S: Store> Sharing<S> {
+    pub fn new(
+        publisher: Option<Arc<Publisher<S>>>,
+        peers: Arc<Peers>,
+        store: Arc<S>,
+        activity: Activity,
+    ) -> Self {
+        Self {
+            publisher,
+            peers,
+            store,
+            activity,
+            have: Mutex::default(),
+        }
+    }
+
+    /// Which paths of `publisher`'s manifest are valid in the local store.
+    async fn held(
+        &self,
+        publisher: NodeIdentity,
+        version: u64,
+        paths: Vec<StorePath>,
+    ) -> Vec<StoreHash> {
+        if let Some((v, at, held)) = self
+            .have
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&publisher).cloned())
+            && v == version
+            && at.elapsed() < HAVE_TTL
+        {
+            return held;
+        }
+        let held: Vec<StoreHash> = match self.store.valid_paths(&paths).await {
+            Ok(valid) => valid.iter().map(StorePath::hash).collect(),
+            Err(e) => {
+                warn!(error = %e, "could not ask Nix which paths are in the store; sharing nothing for now");
+                Vec::new()
+            }
+        };
+        if let Ok(mut cache) = self.have.lock() {
+            cache.insert(publisher, (version, Instant::now(), held.clone()));
+        }
+        held
+    }
+}
+
+impl<S: Store> Handler for Sharing<S> {
+    async fn announcements(&self) -> Vec<Announcement> {
+        let _guard = self.activity.guard();
+        let mut out = Vec::new();
+        if let Some(publisher) = &self.publisher {
+            let own = publisher.announcement();
+            // Nothing published, nothing to announce.
+            if !own.have.is_empty() {
+                out.push(own);
+            }
+        }
+        for (id, known) in self.peers.known().iter() {
+            let paths = known
+                .manifest
+                .entries
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            let have = self.held(*id, known.manifest.version, paths).await;
+            if !have.is_empty() {
+                out.push(Announcement {
+                    have,
+                    ..known.announcement.clone()
+                });
+            }
+        }
+        out
+    }
+
+    async fn nar(&self, hash: StoreHash) -> Option<(u64, NarReader)> {
+        let guard = self.activity.guard();
+        if let Some(publisher) = &self.publisher
+            && let Some((size, reader)) = publisher.open(hash).await
+        {
+            info!(path = %publisher.name_of(hash).unwrap_or_default(), "sharing a published build with a peer");
+            return Some((size, Box::pin(Guarded::new(reader, guard))));
+        }
+        // Only ever serve what a trusted publisher's manifest lists.
+        let known = self.peers.known();
+        let entry = known.values().find_map(|k| k.manifest.get(hash))?;
+        let valid = self
+            .store
+            .valid_paths(std::slice::from_ref(&entry.path))
+            .await
+            .ok()?;
+        if valid.is_empty() {
+            debug!(path = %entry.path, "a peer asked for a path that is no longer in the store");
+            return None;
+        }
+        match self.store.dump(&entry.path).await {
+            Ok(reader) => {
+                info!(path = %entry.path.name(), "sharing a fetched build with a peer");
+                Some((entry.nar_size, Box::pin(Guarded::new(reader, guard))))
+            }
+            Err(e) => {
+                warn!(path = %entry.path, error = %e, "could not read the path from the store");
+                None
+            }
+        }
+    }
+}

@@ -1,0 +1,346 @@
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.services.compadrix;
+  inherit (lib) mkOption mkIf mkMerge types;
+  shared = import ./options.nix { inherit lib cfg; };
+
+  stateDir = "/var/lib/compadrix";
+  hookSocket = "/run/compadrix-hook.sock";
+  credentialsDir = "/run/credentials/compadrix.service";
+  isLighthouse = cfg.mode == "lighthouse";
+  publishes = cfg.publish != [ ];
+  lh = cfg.lighthouse;
+
+  # Secrets reach the unprivileged service through systemd credentials.
+  nodeTokens = lib.filterAttrs (_: l: l.tokenFile != null) cfg.lighthouses;
+  credentials =
+    lib.mapAttrsToList (name: l: "lighthouse-token-${name}:${l.tokenFile}") nodeTokens
+    ++ lib.optional (isLighthouse && lh.tokenFile != null) "relay-token:${lh.tokenFile}";
+
+  nodeSettings = shared.nodeSettings {
+    inherit stateDir hookSocket;
+    credential = name: _: "${credentialsDir}/${name}";
+  };
+
+  lighthouseSettings = {
+    mode = "lighthouse";
+    state_dir = stateDir;
+    lighthouse = {
+      http_bind = lh.httpBind;
+      max_connections_per_ip = lh.maxConnectionsPerIp;
+    }
+    // lib.optionalAttrs lh.tls.enable {
+      tls = {
+        cert = lh.tls.certFile;
+        key = lh.tls.keyFile;
+        https_bind = "[::]:${toString lh.tls.port}";
+        quic_bind = "[::]:${toString lh.tls.quicPort}";
+      };
+    }
+    // lib.optionalAttrs (lh.rateLimit != null) { rate_limit_bytes_per_sec = lh.rateLimit; }
+    // lib.optionalAttrs (lh.quota != null) { quota_bytes_per_day = lh.quota; }
+    // lib.optionalAttrs (lh.tokenFile != null) { token_file = "${credentialsDir}/relay-token"; };
+  };
+
+  configFile = pkgs.writeText "compadrix.json" (
+    builtins.toJSON (if isLighthouse then lighthouseSettings else nodeSettings)
+  );
+
+  hook = pkgs.writeShellScript "compadrix-post-build-hook" ''
+    exec ${lib.getExe cfg.package} hook --socket ${hookSocket}
+  '';
+
+  hardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_INET6"
+      "AF_UNIX"
+      "AF_NETLINK"
+    ];
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    SystemCallArchitectures = "native";
+  };
+in
+{
+  options.services.compadrix =
+    removeAttrs shared [ "nodeSettings" ]
+    // {
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.compadrix;
+        defaultText = lib.literalExpression "compadrix.packages.\${system}.compadrix";
+        description = "The compadrix package.";
+      };
+
+      mode = mkOption {
+        type = types.enum [
+          "member"
+          "lighthouse"
+        ];
+        default = "member";
+        description = ''
+          `member` is a node: it fetches builds, re-shares what it holds and
+          publishes its own builds of the packages in {option}`publish`.
+          `lighthouse` runs the relay / hole-punch coordinator and needs no
+          node configuration.
+        '';
+      };
+
+      openFirewall = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Open the peer port (nodes) or relay ports (lighthouse).";
+      };
+
+      idleTimeout = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = if cfg.mode == "lighthouse" then null else 300;
+        defaultText = lib.literalExpression ''if mode == "lighthouse" then null else 300'';
+        description = ''
+          Idle seconds after which the daemon exits, when {option}`stayAwake`
+          allows it. Its sockets start it again on demand.
+        '';
+      };
+
+      lighthouse = {
+        domain = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "lh.example.net";
+          description = "Public DNS name of the lighthouse.";
+        };
+        tls = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = ''
+              Serve the relay over HTTPS. Without TLS there is no QUIC
+              address discovery, so only disable this for testing.
+            '';
+          };
+          acme = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Obtain the certificate for {option}`domain` through `security.acme`.";
+          };
+          certFile = mkOption {
+            type = types.path;
+            default = "${config.security.acme.certs.${lh.domain}.directory}/fullchain.pem";
+            defaultText = lib.literalExpression ''"''${config.security.acme.certs.''${domain}.directory}/fullchain.pem"'';
+            description = "TLS certificate chain (PEM).";
+          };
+          keyFile = mkOption {
+            type = types.path;
+            default = "${config.security.acme.certs.${lh.domain}.directory}/key.pem";
+            defaultText = lib.literalExpression ''"''${config.security.acme.certs.''${domain}.directory}/key.pem"'';
+            description = "TLS private key (PEM).";
+          };
+          port = mkOption {
+            type = types.port;
+            default = 443;
+            description = "HTTPS port of the relay.";
+          };
+          quicPort = mkOption {
+            type = types.port;
+            default = 7842;
+            description = "UDP port for QUIC address discovery.";
+          };
+        };
+        httpBind = mkOption {
+          type = types.str;
+          default = "127.0.0.1:3340";
+          description = "Plain HTTP listener of the relay.";
+        };
+        rateLimit = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = 10 * 1024 * 1024;
+          description = "Per-client relay rate limit in bytes per second.";
+        };
+        quota = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = 5 * 1024 * 1024 * 1024;
+          description = "Bytes each source address may relay per UTC day.";
+        };
+        maxConnectionsPerIp = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = 16;
+          description = "Concurrent connections allowed per source address.";
+        };
+        tokenFile = mkOption {
+          type = types.nullOr types.path;
+          default = null;
+          description = ''
+            File with a shared token every client must present. Give nodes
+            the same token through `lighthouses.<name>.tokenFile`.
+          '';
+        };
+      };
+    };
+
+  config = mkIf cfg.enable (mkMerge [
+    {
+      users.users.compadrix = {
+        isSystemUser = true;
+        group = "compadrix";
+        home = stateDir;
+      };
+      users.groups.compadrix = { };
+
+      environment.systemPackages = [ cfg.package ];
+
+      # Create the identity and the local Nix key before anything needs them.
+      systemd.services.compadrix-init = {
+        description = "compadrix identity and key setup";
+        wantedBy = [ "multi-user.target" ];
+        before = [
+          "nix-daemon.service"
+          "compadrix.service"
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          User = "compadrix";
+          Group = "compadrix";
+          StateDirectory = "compadrix";
+          StateDirectoryMode = "0755";
+          ExecStart = "${lib.getExe cfg.package} init --state-dir ${stateDir}";
+          # The Nix daemon reads its configuration once: restart it when the
+          # key it has to trust has just been created. The restart must only
+          # be queued: nix-daemon is ordered after this unit, so waiting for
+          # it here would deadlock.
+          ExecStartPost = "+${pkgs.writeShellScript "compadrix-reload-nix" ''
+            if [ -e ${stateDir}/nix.conf.new ]; then
+              rm -f ${stateDir}/nix.conf.new
+              ${config.systemd.package}/bin/systemctl --no-block try-restart nix-daemon.service || true
+            fi
+          ''}";
+        }
+        // hardening;
+      };
+
+      systemd.services.compadrix = {
+        description = "compadrix ${cfg.mode}";
+        after = [
+          "network-online.target"
+          "compadrix-init.service"
+        ];
+        wants = [ "network-online.target" ];
+        requires = [ "compadrix-init.service" ];
+        # nix for store access.
+        path = [
+          config.nix.package
+        ];
+        serviceConfig = {
+          Type = "notify";
+          ExecStart = "${lib.getExe cfg.package} daemon --config ${configFile}";
+          User = "compadrix";
+          Group = "compadrix";
+          StateDirectory = "compadrix";
+          StateDirectoryMode = "0755";
+          LoadCredential = credentials;
+          Restart = "on-failure";
+          RestartSec = 5;
+        }
+        // hardening;
+      };
+    }
+
+    (mkIf (!isLighthouse) {
+      warnings =
+        lib.optional (lib.any (n: n.publish) (lib.attrValues cfg.nodes))
+          "services.compadrix.nodes.<name>.publish is deprecated: list the accepted packages in `accept` (`accept = [ \"*\" ]` keeps the old behaviour).";
+
+      # Nix asks the local daemon; the key it signs with never leaves this
+      # machine and is picked up through the include below.
+      nix.settings.extra-substituters = [ "http://127.0.0.1:${toString cfg.port}" ];
+      nix.extraOptions = ''
+        !include ${stateDir}/nix.conf
+      '';
+
+      # So `compadrix publish` and friends find the daemon.
+      environment.variables.COMPADRIX_HOOK_SOCKET = hookSocket;
+
+      # Started at boot so the node shares what it has. When it exits (idle
+      # on battery) the sockets bring it back: Nix asking for a path, or a
+      # finished build to publish.
+      systemd.services.compadrix = {
+        wantedBy = [ "multi-user.target" ];
+        # The daemon gets its sockets from systemd and, as an unprivileged
+        # user, cannot create the hook socket itself: the socket unit must
+        # always be up first, also when both are restarted together.
+        requires = [ "compadrix.socket" ];
+        after = [ "compadrix.socket" ];
+      };
+      systemd.sockets.compadrix = {
+        description = "compadrix sockets";
+        wantedBy = [ "sockets.target" ];
+        # Order matters: the daemon expects the substituter first.
+        listenStreams = [
+          "127.0.0.1:${toString cfg.port}"
+          hookSocket
+        ];
+        socketConfig = {
+          SocketUser = "compadrix";
+          SocketGroup = "compadrix";
+          SocketMode = "0660";
+        };
+      };
+
+      # Plugging in the charger brings a sleeping node back to share.
+      services.udev.extraRules = mkIf (cfg.stayAwake == "on-ac") ''
+        SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="${config.systemd.package}/bin/systemctl start --no-block compadrix.service"
+      '';
+
+      networking.firewall.allowedUDPPorts = mkIf cfg.openFirewall (
+        [ cfg.peerPort ] ++ lib.optional cfg.mdns 5353
+      );
+    })
+
+    (mkIf (!isLighthouse && publishes) {
+      nix.settings.post-build-hook = hook;
+    })
+
+    (mkIf isLighthouse {
+      assertions = [
+        {
+          assertion = !lh.tls.enable || !lh.tls.acme || lh.domain != null;
+          message = "services.compadrix.lighthouse.domain must be set to obtain a certificate.";
+        }
+      ];
+
+      systemd.services.compadrix = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+        serviceConfig.CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+      };
+
+      security.acme.certs = mkIf (lh.tls.enable && lh.tls.acme) {
+        ${lh.domain} = {
+          group = "compadrix";
+          reloadServices = [ "compadrix.service" ];
+        };
+      };
+
+      networking.firewall = mkIf cfg.openFirewall {
+        allowedTCPPorts = lib.optional lh.tls.enable lh.tls.port;
+        allowedUDPPorts = lib.optional lh.tls.enable lh.tls.quicPort;
+      };
+    })
+  ]);
+}

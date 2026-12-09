@@ -1,0 +1,371 @@
+//! A compadrix network node.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use async_compression::tokio::bufread::ZstdDecoder;
+use compadrix_core::{
+    NodeIdentity, StoreHash,
+    wire::{ALPN, ALPN_LIGHTHOUSE, Announcement, MAX_MANIFEST_FRAME, NarHeader, Request},
+};
+use compadrix_crypto::SecretIdentity;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::{Connection, presets},
+    tls::CaTlsConfig,
+};
+use rustls::pki_types::CertificateDer;
+use tokio::io::{AsyncReadExt as _, BufReader};
+use tracing::{debug, warn};
+
+use crate::{Handler, NarReader, NetError, crypto_provider, frame, handshake, rpc};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A lighthouse relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaySpec {
+    pub url: String,
+    /// Shared access token, if the lighthouse requires one.
+    pub token: Option<String>,
+}
+
+impl RelaySpec {
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            token: None,
+        }
+    }
+}
+
+/// What kind of connections an endpoint accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Dial only.
+    Client,
+    /// Accept peers and serve a [`Handler`].
+    Peer,
+    /// Accept anyone, only to prove the lighthouse identity.
+    Lighthouse,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub secret: Arc<SecretIdentity>,
+    /// Trusted identities and their configured names.
+    pub trusted: HashMap<NodeIdentity, String>,
+    pub role: Role,
+    /// Socket to bind. `None` picks an ephemeral port on all interfaces.
+    pub bind: Option<SocketAddr>,
+    /// Lighthouses to use as relays.
+    pub relays: Vec<RelaySpec>,
+    /// Extra trusted TLS root certificates (DER) for lighthouses, in addition
+    /// to the built-in WebPKI roots.
+    pub extra_roots: Vec<Vec<u8>>,
+    /// Trust exactly this TLS certificate (DER) for relays, whatever its
+    /// name. Overrides `extra_roots`.
+    pub pinned_relay_cert: Option<Vec<u8>>,
+    /// Find and announce peers on the LAN with mDNS.
+    pub mdns: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    endpoint: Endpoint,
+    secret: Arc<SecretIdentity>,
+    trusted: Arc<HashMap<NodeIdentity, String>>,
+    /// Relays to include when dialing; lighthouses that failed their
+    /// identity check are removed.
+    relays: Arc<RwLock<Vec<RelayUrl>>>,
+}
+
+fn parse_relay(url: &str) -> Result<RelayUrl, NetError> {
+    url.parse::<RelayUrl>()
+        .map_err(|e| NetError::Bind(format!("bad lighthouse URL {url}: {e}")))
+}
+
+impl Node {
+    pub async fn bind(config: NodeConfig) -> Result<Self, NetError> {
+        let bind_err = |e: &dyn std::fmt::Display| NetError::Bind(e.to_string());
+
+        let mut urls = Vec::new();
+        let mut relay_configs = Vec::new();
+        for spec in &config.relays {
+            let url = parse_relay(&spec.url)?;
+            let mut relay = RelayConfig::from(url.clone());
+            if let Some(token) = &spec.token {
+                relay = relay.with_auth_token(token.clone());
+            }
+            urls.push(url);
+            relay_configs.push(relay);
+        }
+        let relay_mode = if relay_configs.is_empty() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Custom(RelayMap::from_iter(relay_configs))
+        };
+
+        let mut builder = Endpoint::builder(presets::Empty)
+            .crypto_provider(crypto_provider())
+            .secret_key(SecretKey::from_bytes(&config.secret.ed25519_seed()))
+            .relay_mode(relay_mode);
+        if let Some(der) = config.pinned_relay_cert.clone() {
+            builder = builder.ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
+                move |provider| {
+                    Ok(Arc::new(crate::pin::PinnedCert {
+                        der: der.clone(),
+                        provider,
+                    }))
+                },
+            )));
+        } else if !config.extra_roots.is_empty() {
+            let roots = config.extra_roots.iter().cloned().map(CertificateDer::from);
+            builder = builder.ca_tls_config(CaTlsConfig::embedded().with_extra_roots(roots));
+        }
+        builder = match config.role {
+            Role::Client => builder,
+            Role::Peer => builder.alpns(vec![ALPN.to_vec()]),
+            Role::Lighthouse => builder.alpns(vec![ALPN_LIGHTHOUSE.to_vec()]),
+        };
+        if let Some(addr) = config.bind {
+            builder = builder.bind_addr(addr).map_err(|e| bind_err(&e))?;
+        }
+        if config.mdns {
+            builder =
+                builder.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
+        }
+        let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
+        debug!(identity = %config.secret.identity(), sockets = ?endpoint.bound_sockets(), "endpoint bound");
+
+        Ok(Self {
+            endpoint,
+            secret: config.secret,
+            trusted: Arc::new(config.trusted),
+            relays: Arc::new(RwLock::new(urls)),
+        })
+    }
+
+    /// Addresses this node is reachable on (for tests and status).
+    #[must_use]
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> NodeIdentity {
+        self.secret.identity()
+    }
+
+    fn dial_relays(&self) -> Vec<RelayUrl> {
+        self.relays.read().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// Start or stop dialing peers through the lighthouse at `url`.
+    pub fn set_relay_trusted(&self, url: &str, trusted: bool) {
+        let (Ok(url), Ok(mut relays)) = (parse_relay(url), self.relays.write()) else {
+            return;
+        };
+        relays.retain(|r| *r != url);
+        if trusted {
+            relays.push(url);
+        }
+    }
+
+    /// Connect to a trusted peer and run the hybrid handshake.
+    ///
+    /// `addrs` are known direct addresses; mDNS is used in addition when
+    /// configured, and lighthouse relays when `use_relay` is set.
+    pub async fn connect(
+        &self,
+        peer: &NodeIdentity,
+        addrs: &[SocketAddr],
+        use_relay: bool,
+    ) -> Result<PeerConn, NetError> {
+        if !self.trusted.contains_key(peer) {
+            return Err(NetError::Untrusted);
+        }
+        let id =
+            EndpointId::from_bytes(&peer.ed25519).map_err(|e| NetError::Connect(e.to_string()))?;
+        let mut addr = EndpointAddr::new(id);
+        for a in addrs {
+            addr = addr.with_ip_addr(*a);
+        }
+        if use_relay {
+            for relay in self.dial_relays() {
+                addr = addr.with_relay_url(relay);
+            }
+        }
+
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
+            .await
+            .map_err(|_| NetError::Timeout("connect"))?
+            .map_err(|e| NetError::Connect(e.to_string()))?;
+
+        match handshake::dial(&conn, &self.secret, &self.trusted).await {
+            Ok(auth) if auth.identity == *peer => Ok(PeerConn {
+                conn,
+                identity: auth.identity,
+            }),
+            Ok(_) => {
+                conn.close(1u32.into(), b"wrong identity");
+                Err(NetError::Handshake(
+                    "peer authenticated as a different identity".into(),
+                ))
+            }
+            Err(e) => {
+                conn.close(1u32.into(), b"handshake failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Accept connections and serve `handler` until the endpoint closes.
+    pub async fn serve<H: Handler>(&self, handler: Arc<H>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let (secret, trusted, handler) =
+                (self.secret.clone(), self.trusted.clone(), handler.clone());
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        debug!(error = %e, "incoming connection did not complete");
+                        return;
+                    }
+                };
+                match handshake::accept(&conn, &secret, &trusted).await {
+                    Ok(peer) => {
+                        let name = trusted.get(&peer.identity).cloned().unwrap_or_default();
+                        debug!(peer = %name, "peer connected");
+                        rpc::serve_connection(conn, peer.identity, handler).await;
+                    }
+                    // Anyone can reach the socket; strangers are routine.
+                    Err(NetError::Untrusted) => {
+                        debug!("turned away a connection from an unknown key");
+                        conn.close(1u32.into(), b"rejected");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "a known node failed to authenticate");
+                        conn.close(1u32.into(), b"rejected");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Lighthouse side: prove this endpoint's hybrid identity to anyone who
+    /// asks, until the endpoint closes. Reveals nothing but public keys.
+    pub async fn serve_lighthouse_identity(&self) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let secret = self.secret.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                if let Err(e) = handshake::lighthouse_prove(&conn, &secret).await {
+                    debug!(error = %e, "could not deliver the identity proof");
+                }
+                conn.close(0u32.into(), b"done");
+            });
+        }
+    }
+
+    /// Check that the lighthouse at `url` holds the pinned identity, by
+    /// reaching its endpoint through that relay and verifying a hybrid
+    /// signature bound to the session.
+    pub async fn verify_lighthouse(
+        &self,
+        url: &str,
+        pinned: &NodeIdentity,
+    ) -> Result<(), NetError> {
+        let id = EndpointId::from_bytes(&pinned.ed25519)
+            .map_err(|e| NetError::Connect(e.to_string()))?;
+        let addr = EndpointAddr::new(id).with_relay_url(parse_relay(url)?);
+        let conn = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.endpoint.connect(addr, ALPN_LIGHTHOUSE),
+        )
+        .await
+        .map_err(|_| NetError::Timeout("lighthouse connect"))?
+        .map_err(|e| NetError::Connect(e.to_string()))?;
+        let result = handshake::lighthouse_verify(&conn, pinned).await;
+        conn.close(0u32.into(), b"done");
+        result
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// An authenticated connection to a peer.
+#[derive(Debug, Clone)]
+pub struct PeerConn {
+    conn: Connection,
+    identity: NodeIdentity,
+}
+
+impl PeerConn {
+    #[must_use]
+    pub const fn identity(&self) -> NodeIdentity {
+        self.identity
+    }
+
+    /// Whether the underlying connection is still open.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+
+    /// Ask the peer what it offers. The announcements are **unverified**:
+    /// check each with [`crate::verify_announcement`].
+    pub async fn announcements(&self) -> Result<Vec<Announcement>, NetError> {
+        let run = async {
+            let (mut send, mut recv) = self
+                .conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::write(&mut send, &Request::Announcements).await?;
+            send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::read(&mut recv, MAX_MANIFEST_FRAME).await
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, run)
+            .await
+            .map_err(|_| NetError::Timeout("announcements"))?
+    }
+
+    /// Open a NAR. Returns the decompressed stream, capped at the size the
+    /// peer announced, or `None` if the peer does not publish `hash`.
+    pub async fn nar(&self, hash: StoreHash) -> Result<Option<(u64, NarReader)>, NetError> {
+        let run = async {
+            let (mut send, mut recv) = self
+                .conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::write(&mut send, &Request::Nar { hash }).await?;
+            send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
+            let header: NarHeader = frame::read(&mut recv, 64).await?;
+            Ok::<_, NetError>((header, recv))
+        };
+        let (header, recv) = tokio::time::timeout(REQUEST_TIMEOUT, run)
+            .await
+            .map_err(|_| NetError::Timeout("nar request"))??;
+        match header {
+            NarHeader::NotFound => Ok(None),
+            NarHeader::Found { nar_size } => {
+                let reader = ZstdDecoder::new(BufReader::new(recv)).take(nar_size);
+                Ok(Some((nar_size, Box::pin(reader))))
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"done");
+    }
+}

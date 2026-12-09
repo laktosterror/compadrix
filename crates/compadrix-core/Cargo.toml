@@ -1,0 +1,16 @@
+[package]
+name = "compadrix-core"
+description = "Pure types and formats for compadrix: store paths, narinfo, manifests, identities, wire messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+data-encoding.workspace = true
+postcard.workspace = true

@@ -1,0 +1,328 @@
+//! The compadrix daemon.
+
+pub mod activity;
+pub mod config;
+pub mod lighthouse;
+pub mod meter;
+pub mod peers;
+pub mod power;
+pub mod publisher;
+pub mod share;
+pub mod substituter;
+
+use std::{collections::HashMap, os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration};
+
+use anyhow::{Context as _, Result, bail};
+use compadrix_crypto::{NixKey, SecretIdentity};
+use compadrix_net::{Node, NodeConfig, RelaySpec, Role};
+use compadrix_store::Store;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+use tokio::net::{TcpListener, UnixListener};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info};
+
+use crate::{
+    activity::Activity,
+    config::{Config, Mode, read_secret_file},
+    peers::{LighthouseSpec, PeerSettings, PeerSpec, Peers},
+    publisher::{Publisher, PublisherSettings},
+    share::Sharing,
+    substituter::App,
+};
+
+/// File name of the node identity seed inside the state directory.
+pub const IDENTITY_FILE: &str = "identity.key";
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+/// The substituter listener and, when the service manager passes one, the
+/// hook socket. Sockets come from systemd if socket-activated (TCP first,
+/// then the hook's Unix socket); otherwise the substituter is bound here.
+fn listeners(config: &Config) -> Result<(TcpListener, Option<UnixListener>)> {
+    let mut fds = listenfd::ListenFd::from_env();
+    let tcp = match fds
+        .take_tcp_listener(0)
+        .context("inherited socket 0 is not TCP")?
+    {
+        Some(l) => {
+            debug!("using sockets passed by the service manager");
+            l
+        }
+        None => std::net::TcpListener::bind(config.listen)
+            .with_context(|| format!("binding {}", config.listen))?,
+    };
+    tcp.set_nonblocking(true)?;
+    let hook = if fds.len() > 1 {
+        fds.take_unix_listener(1)
+            .context("inherited socket 1 is not a Unix socket")?
+    } else {
+        None
+    };
+    let hook = match hook {
+        Some(l) => {
+            l.set_nonblocking(true)?;
+            Some(UnixListener::from_std(l)?)
+        }
+        None => None,
+    };
+    Ok((TcpListener::from_std(tcp)?, hook))
+}
+
+async fn shutdown_signal() {
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
+    }
+}
+
+/// Create (or load) everything a node keeps in its state directory: the
+/// identity seed, the local-only Nix signing key, and the `nix.conf` snippet
+/// that makes Nix trust that key.
+///
+/// When the snippet is written for the first time a `nix.conf.new` marker is
+/// left next to it, so the service manager knows the Nix daemon must reload.
+pub fn init_state(state_dir: &std::path::Path) -> Result<(SecretIdentity, NixKey)> {
+    std::fs::create_dir_all(state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    let secret = SecretIdentity::load_or_create(&state_dir.join(IDENTITY_FILE))
+        .context("loading node identity")?;
+    let nix_key = NixKey::load_or_create(
+        &state_dir.join("nix-key.secret"),
+        &format!("compadrix-{}-1", hostname()),
+    )
+    .context("loading local Nix signing key")?;
+
+    let nix_conf = state_dir.join("nix.conf");
+    let wanted = format!("extra-trusted-public-keys = {}\n", nix_key.public_string());
+    if std::fs::read_to_string(&nix_conf).ok().as_deref() != Some(wanted.as_str()) {
+        std::fs::write(&nix_conf, wanted)?;
+        std::fs::set_permissions(&nix_conf, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::write(state_dir.join("nix.conf.new"), "")?;
+    }
+    Ok((secret, nix_key))
+}
+
+/// Lighthouse relays, their tokens and any extra CA roots, from the config.
+fn relay_setup(config: &Config) -> Result<(Vec<RelaySpec>, Vec<Vec<u8>>)> {
+    let mut relays = Vec::new();
+    let mut roots = Vec::new();
+    for (name, lighthouse) in &config.lighthouses {
+        let token = lighthouse
+            .token_file
+            .as_deref()
+            .map(|f| {
+                read_secret_file(f)
+                    .with_context(|| format!("reading token of lighthouse {name}: {}", f.display()))
+            })
+            .transpose()?;
+        relays.push(RelaySpec {
+            url: lighthouse.url.clone(),
+            token,
+        });
+        if let Some(ca) = &lighthouse.ca_file {
+            for cert in CertificateDer::pem_file_iter(ca)
+                .with_context(|| format!("reading CA of lighthouse {name}: {}", ca.display()))?
+            {
+                roots.push(
+                    cert.with_context(|| format!("parsing {}", ca.display()))?
+                        .to_vec(),
+                );
+            }
+        }
+    }
+    Ok((relays, roots))
+}
+
+/// Run the daemon until a shutdown signal, `cancel`, or idle timeout.
+pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationToken) -> Result<()> {
+    if config.mode == Mode::Lighthouse {
+        let settings = config
+            .lighthouse
+            .as_ref()
+            .context("lighthouse mode needs `lighthouse` settings")?;
+        let lighthouse = lighthouse::spawn(settings, &config.state_dir).await?;
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = cancel.cancelled() => {}
+        }
+        info!("lighthouse stopping");
+        return lighthouse.shutdown().await;
+    }
+
+    let (secret, nix_key) = init_state(&config.state_dir)?;
+    let secret = Arc::new(secret);
+    let me = secret.identity();
+    debug!(identity = %me, "starting member");
+
+    // A node ignores its own entry, so one shared node list works everywhere.
+    let others: Vec<_> = config.nodes.iter().filter(|(_, n)| n.key != me).collect();
+    let trusted: HashMap<_, _> = others
+        .iter()
+        .map(|(name, n)| (n.key, (*name).clone()))
+        .collect();
+    if trusted.len() != others.len() {
+        bail!("two nodes share the same key");
+    }
+
+    // Every node accepts peers: whatever it holds, it shares.
+    let (relays, extra_roots) = relay_setup(&config)?;
+    let node = Node::bind(NodeConfig {
+        secret: secret.clone(),
+        trusted,
+        role: Role::Peer,
+        bind: config.bind,
+        relays,
+        extra_roots,
+        pinned_relay_cert: None,
+        mdns: config.mdns,
+    })
+    .await?;
+
+    let node_count = others.len();
+    let peer_specs = others
+        .iter()
+        .map(|(name, n)| PeerSpec {
+            name: (*name).clone(),
+            identity: n.key,
+            addrs: n.addrs.clone(),
+            accept: n.accept.clone(),
+        })
+        .collect();
+    let lighthouses = config
+        .lighthouses
+        .iter()
+        .map(|(name, l)| LighthouseSpec {
+            name: name.clone(),
+            url: l.url.clone(),
+            key: l.key,
+        })
+        .collect();
+    let peers = Arc::new(Peers::new(
+        node.clone(),
+        peer_specs,
+        lighthouses,
+        PeerSettings {
+            max_downloads: config.max_downloads,
+            state_dir: Some(config.state_dir.clone()),
+        },
+    ));
+    let activity = Activity::default();
+    let mut tasks = tokio::task::JoinSet::new();
+    let (listener, hook_listener) = listeners(&config)?;
+
+    // Every member can publish: automatically for the packages in `publish`,
+    // or explicitly with `compadrix publish`.
+    let publisher = {
+        let publisher = Arc::new(Publisher::load(
+            store.clone(),
+            secret.clone(),
+            PublisherSettings {
+                patterns: config.publish.clone(),
+                upstream_keys: config.upstream_keys.clone(),
+                upstream_caches: config.upstream_caches.clone(),
+                keep_generations: config.keep_generations,
+                state_dir: config.state_dir.clone(),
+            },
+        )?);
+        let hook_listener = match hook_listener {
+            Some(listener) => listener,
+            None => {
+                let socket = config.hook_socket();
+                let _ = std::fs::remove_file(&socket);
+                let listener = UnixListener::bind(&socket)
+                    .with_context(|| format!("binding {}", socket.display()))?;
+                // Builds run as other users (root under the nix-daemon).
+                std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
+                listener
+            }
+        };
+        tasks.spawn(publisher::serve_hook_socket(
+            hook_listener,
+            publisher.clone(),
+            activity.clone(),
+        ));
+        Some(publisher)
+    };
+
+    let sharing = Arc::new(Sharing::new(
+        publisher,
+        peers.clone(),
+        store,
+        activity.clone(),
+    ));
+    let serving = node.clone();
+    tasks.spawn(async move { serving.serve(sharing).await });
+
+    let app = Arc::new(App {
+        peers: peers.clone(),
+        nix_key,
+        activity: activity.clone(),
+        identity: me.to_string(),
+        mode: format!("{:?}", config.mode).to_lowercase(),
+    });
+    info!(
+        substituter = %listener.local_addr().map_or_else(|_| config.listen.to_string(), |a| a.to_string()),
+        nodes = node_count,
+        lighthouses = config.lighthouses.len(),
+        publishes = %if config.publish.is_empty() { "nothing".to_owned() } else { config.publish.join(", ") },
+        "member ready"
+    );
+
+    let stop = cancel.clone();
+    let server = axum::serve(listener, substituter::router(app))
+        .with_graceful_shutdown(async move { stop.cancelled().await });
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+
+    // On mains power the node stays up and shares; on battery it leaves
+    // once nothing has happened for a while.
+    let idle = async {
+        let Some(limit) = config.idle_timeout_secs.map(Duration::from_secs) else {
+            return std::future::pending().await;
+        };
+        loop {
+            let tick = limit
+                .min(Duration::from_secs(5))
+                .max(Duration::from_millis(100));
+            tokio::time::sleep(tick).await;
+            if activity.idle_for().is_some_and(|idle| idle >= limit)
+                && config.stay_awake.may_exit(&config.power_supplies)
+            {
+                return;
+            }
+        }
+    };
+
+    let served = tokio::select! {
+        result = server => result.context("substituter server failed"),
+        () = shutdown_signal() => { info!("stopping"); Ok(()) }
+        () = idle => { info!("idle; exiting until Nix or a build needs this node again"); Ok(()) }
+        () = cancel.cancelled() => Ok(()),
+    };
+
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    cancel.cancel();
+    tasks.shutdown().await;
+    peers.close().await;
+    if tokio::time::timeout(Duration::from_secs(3), node.close())
+        .await
+        .is_err()
+    {
+        debug!("peer connections did not close within the time limit");
+    }
+    served
+}
