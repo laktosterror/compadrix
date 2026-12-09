@@ -54,8 +54,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "identity": app.identity,
         "mode": app.mode,
         "nix_public_key": app.nix_key.public_string(),
-        "nodes": status.nodes,
-        "publishers": status.publishers,
+        "members": status.members,
         "lighthouses": status.lighthouses,
     }))
     .into_response()

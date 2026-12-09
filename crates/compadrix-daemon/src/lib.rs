@@ -170,13 +170,13 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
     debug!(identity = %me, "starting member");
 
     // A node ignores its own entry, so one shared node list works everywhere.
-    let others: Vec<_> = config.nodes.iter().filter(|(_, n)| n.key != me).collect();
+    let others: Vec<_> = config.members.iter().filter(|(_, n)| n.key != me).collect();
     let trusted: HashMap<_, _> = others
         .iter()
         .map(|(name, n)| (n.key, (*name).clone()))
         .collect();
     if trusted.len() != others.len() {
-        bail!("two nodes share the same key");
+        bail!("two members share the same key");
     }
 
     // Every node accepts peers: whatever it holds, it shares.
@@ -193,7 +193,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
     })
     .await?;
 
-    let node_count = others.len();
+    let member_count = others.len();
     let peer_specs = others
         .iter()
         .map(|(name, n)| PeerSpec {
@@ -277,7 +277,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
     });
     info!(
         substituter = %listener.local_addr().map_or_else(|_| config.listen.to_string(), |a| a.to_string()),
-        nodes = node_count,
+        members = member_count,
         lighthouses = config.lighthouses.len(),
         publishes = %if config.publish.is_empty() { "nothing".to_owned() } else { config.publish.join(", ") },
         "member ready"

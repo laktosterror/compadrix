@@ -27,12 +27,12 @@ let
       services.compadrix = {
         enable = true;
         mdns = false; # force discovery through the lighthouse
-        nodes.publisher = {
+        members.publisher = {
           key = keys.publisher;
           accept = [ "myapp" ];
         };
-        nodes.client.key = keys.client;
-        nodes.client2.key = keys.client2;
+        members.client.key = keys.client;
+        members.client2.key = keys.client2;
         lighthouses.vps = {
           url = "http://${nodes.lighthouse.networking.primaryIPAddress}:3340";
           key = keys.lighthouse;
@@ -151,7 +151,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a published build outside the accept list is not fetched"):
         # The publisher shares it explicitly, but nodes accept only myapp.
         publisher.succeed(f"compadrix publish {other}")
-        client.wait_until_succeeds("compadrix status | grep -q '\"entries\": 2'", timeout=120)
+        client.wait_until_succeeds("compadrix status | grep -q '\"publishes\": 2'", timeout=120)
         client.fail(f"nix-store --realise {other}")
 
     with subtest("a node re-shares what it fetched once the publisher is gone"):

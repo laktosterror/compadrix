@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Show this host's identity (creating it on first use).
     ///
-    /// Paste the printed `cpx1…` string into `services.compadrix.nodes`
+    /// Paste the printed `cpx1…` string into `services.compadrix.members`
     /// on the hosts that should trust this one.
     Identity {
         #[arg(long, env = "COMPADRIX_STATE_DIR", default_value = DEFAULT_STATE_DIR)]

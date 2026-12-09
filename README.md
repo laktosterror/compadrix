@@ -44,9 +44,9 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
 3. Put the identities in one shared file and import it on every host:
 
    ```nix
-   # compadrix-nodes.nix
+   # compadrix-members.nix
    {
-     services.compadrix.nodes = {
+     services.compadrix.members = {
        desktop = { key = "cpx1…"; accept = [ "myapp" "mytool" ]; };
        homelab = { key = "cpx1…"; accept = [ "mylib" ]; };
        laptop  = { key = "cpx1…"; };
@@ -73,7 +73,7 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
    # laptop: fetch and re-share
    services.compadrix = { enable = true; openFirewall = true; };
 
-   # VPS: lighthouse — note: no nodes configured
+   # VPS: lighthouse — note: no members configured
    services.compadrix = {
      enable = true;
      mode = "lighthouse";
@@ -83,7 +83,7 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
    ```
 
 From then on, anything a publisher builds whose name is `myapp` or starts
-with `myapp-` is offered to the other nodes. `nix build` on the laptop
+with `myapp-` is offered to the other members. `nix build` on the laptop
 fetches it from a peer instead of compiling.
 
 ## Commands
@@ -91,7 +91,7 @@ fetches it from a peer instead of compiling.
 | Command | Purpose |
 |---|---|
 | `compadrix identity` | Print this host's `cpx1…` identity (created on first use). |
-| `compadrix status` | Show nodes, what they offer, publishers and lighthouses. |
+| `compadrix status` | Show the other members, what they offer and publish, and the lighthouses. |
 | `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 | `compadrix published` | List what this publisher shares. |
@@ -103,7 +103,7 @@ fetches it from a peer instead of compiling.
 | Option | Default | Purpose |
 |---|---|---|
 | `publish` | `[ ]` | Package names a publisher shares. |
-| `nodes.<name>.accept` | `[ ]` | Packages accepted when that node built them. `*` is a wildcard. |
+| `members.<name>.accept` | `[ ]` | Packages accepted when that node built them. `*` is a wildcard. |
 | `keepGenerations` | `null` | Keep only the newest N builds per package. |
 | `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
 | `stayAwake` | `on-ac` | Stay up and share on mains power; exit when idle on battery. `always` and `never` override. |

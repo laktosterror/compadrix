@@ -23,6 +23,14 @@ let
   '';
 in
 {
+  # `nodes` is the old name of `members`.
+  imports = [
+    (lib.mkRenamedOptionModule
+      [ "services" "compadrix" "nodes" ]
+      [ "services" "compadrix" "members" ]
+    )
+  ];
+
   options.services.compadrix =
     removeAttrs shared [ "nodeSettings" ]
     // {

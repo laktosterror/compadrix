@@ -350,14 +350,14 @@ async fn connected(peers: &Peers) -> (bool, String) {
     // The first refresh may race the publisher's relay registration.
     for _ in 0..3 {
         let status = peers.status().await;
-        let (publishers, lighthouses) = (status.nodes, status.lighthouses);
+        let (publishers, lighthouses) = (status.members, status.lighthouses);
         if publishers[0].connected {
             return (true, lighthouses[0].identity.to_owned());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let status = peers.status().await;
-    let (publishers, lighthouses) = (status.nodes, status.lighthouses);
+    let (publishers, lighthouses) = (status.members, status.lighthouses);
     (publishers[0].connected, lighthouses[0].identity.to_owned())
 }
 
@@ -402,7 +402,7 @@ async fn pinned_lighthouse_policy() {
     let wrong = SecretIdentity::from_master([77; 32]).identity();
     let peers = peers_for(fresh().await, &pub_secret, &url, Some(wrong)).await;
     let status = peers.status().await;
-    let (publishers, lighthouses) = (status.nodes, status.lighthouses);
+    let (publishers, lighthouses) = (status.members, status.lighthouses);
     assert!(!publishers[0].connected);
     assert!(
         matches!(lighthouses[0].identity, "mismatch" | "no answer"),

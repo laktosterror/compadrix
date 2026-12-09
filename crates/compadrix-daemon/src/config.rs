@@ -26,9 +26,10 @@ pub struct Config {
     /// UDP socket for peer traffic.
     #[serde(default)]
     pub bind: Option<SocketAddr>,
-    /// Trusted nodes by name.
-    #[serde(default)]
-    pub nodes: BTreeMap<String, NodeEntry>,
+    /// The other members this one trusts, by name. (`nodes` is the old name
+    /// of this key and is still read.)
+    #[serde(default, alias = "nodes")]
+    pub members: BTreeMap<String, MemberEntry>,
     #[serde(default)]
     pub lighthouses: BTreeMap<String, LighthouseEntry>,
     /// Package name patterns this node publishes (`*` is a wildcard).
@@ -69,10 +70,10 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NodeEntry {
+pub struct MemberEntry {
     #[serde(deserialize_with = "identity_from_str")]
     pub key: NodeIdentity,
-    /// Package name patterns accepted when built and signed by this node
+    /// Package name patterns accepted when built and signed by this member
     /// (`*` is a wildcard). Empty: its builds are not accepted.
     #[serde(default)]
     pub accept: Vec<String>,
@@ -215,12 +216,12 @@ mod tests {
         };
         let json = format!(
             r#"{{"mode":"member","state_dir":"/var/lib/compadrix",
-                "nodes":{{"desktop":{{"key":"{id}","accept":["myapp","*-deps"]}}}},
+                "members":{{"desktop":{{"key":"{id}","accept":["myapp","*-deps"]}}}},
                 "lighthouses":{{"vps":{{"url":"https://lh.example.net"}}}}}}"#
         );
         let cfg = Config::from_json(&json).unwrap();
         assert_eq!(cfg.mode, Mode::Member);
-        assert_eq!(cfg.nodes["desktop"].key, id);
+        assert_eq!(cfg.members["desktop"].key, id);
         assert_eq!(cfg.listen.port(), 37515);
         assert!(cfg.mdns);
 

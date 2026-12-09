@@ -103,9 +103,9 @@ lighthouse). A machine ignores its own entry, so the same file works
 everywhere.
 
 ```nix
-# compadrix-nodes.nix
+# compadrix-members.nix
 {
-  services.compadrix.nodes = {
+  services.compadrix.members = {
     desktop = { key = "cpx1…"; accept = [ "myapp" "mytool" ]; };
     homelab = { key = "cpx1…"; accept = [ "mylib" ]; };
     laptop  = { key = "cpx1…"; };
@@ -166,7 +166,7 @@ $ nix config show | grep -E '^(substituters|trusted-public-keys)'
 # must contain http://127.0.0.1:37515 and a key named compadrix-<host>-1
 
 $ compadrix status
-# "nodes": every other member, "connected": true for those that are up
+# "members": every other member, "connected": true for those that are up
 # "lighthouses": "connected": true, and "identity": "verified" if its key is pinned
 ```
 

@@ -133,7 +133,7 @@ async fn publish_and_substitute() {
     let pub_cfg = Config::from_json(
         &serde_json::json!({
             "mode": "member", "state_dir": pub_dir.0, "listen": pub_http, "bind": pub_quic,
-            "nodes": nodes, "publish": ["myapp"], "mdns": false,
+            "members": nodes, "publish": ["myapp"], "mdns": false,
         })
         .to_string(),
     )
@@ -141,7 +141,7 @@ async fn publish_and_substitute() {
     let cli_cfg = Config::from_json(
         &serde_json::json!({
             "mode": "member", "state_dir": cli_dir.0, "listen": cli_http,
-            "nodes": nodes, "mdns": false,
+            "members": nodes, "mdns": false,
         })
         .to_string(),
     )
@@ -352,7 +352,7 @@ async fn a_node_reshares_what_it_fetched() {
         Config::from_json(
             &serde_json::json!({
                 "mode": mode, "state_dir": dir, "listen": http, "bind": quic,
-                "nodes": nodes, "publish": ["myapp"], "mdns": false,
+                "members": nodes, "publish": ["myapp"], "mdns": false,
                 "upstream_caches": [],
             })
             .to_string(),

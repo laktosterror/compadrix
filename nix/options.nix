@@ -7,10 +7,10 @@ in
 {
   enable = mkEnableOption "compadrix, a peer-to-peer Nix binary cache for your own packages";
 
-  nodes = mkOption {
+  members = mkOption {
     default = { };
     description = ''
-      Trusted nodes. Adding a node and its key here is all it takes to
+      The other members this one trusts. Adding a member and its key here is all it takes to
       trust it. A host ignores its own entry, so the same set can be
       imported everywhere.
     '';
@@ -177,11 +177,11 @@ in
       mode = "member";
       state_dir = stateDir;
       listen = "127.0.0.1:${toString cfg.port}";
-      nodes = lib.mapAttrs (_: n: {
+      members = lib.mapAttrs (_: n: {
         inherit (n) key addrs;
         # `publish = true` is the old spelling of `accept = [ "*" ]`.
         accept = lib.unique (n.accept ++ lib.optional n.publish "*");
-      }) cfg.nodes;
+      }) cfg.members;
       lighthouses = lib.mapAttrs (
         name: l:
         {

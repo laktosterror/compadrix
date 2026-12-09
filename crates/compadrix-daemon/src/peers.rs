@@ -70,19 +70,18 @@ impl Default for PeerSettings {
     }
 }
 
+/// What this member knows about another one.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct NodeStatus {
+pub struct MemberStatus {
     pub name: String,
     pub connected: bool,
-    /// Store paths this node offered at the last refresh.
+    /// Store paths it could serve at the last refresh: its own builds and
+    /// ones it fetched from others.
     pub offers: usize,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct PublisherStatus {
-    pub name: String,
-    pub manifest_version: u64,
-    pub entries: usize,
+    /// Store paths in the newest list of builds it has published itself.
+    pub publishes: usize,
+    /// How many of those this member accepts (see `accept`).
+    pub accepted: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -101,8 +100,7 @@ pub struct LighthouseStatus {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Status {
-    pub nodes: Vec<NodeStatus>,
-    pub publishers: Vec<PublisherStatus>,
+    pub members: Vec<MemberStatus>,
     pub lighthouses: Vec<LighthouseStatus>,
 }
 
@@ -325,7 +323,7 @@ impl Peers {
                                 "lighthouse is connected but has not proven its identity; not dialing through it yet");
                         } else {
                             warn!(lighthouse = %lighthouse.name, error = %e,
-                                "lighthouse is unreachable; nodes outside the local network cannot be reached");
+                                "lighthouse is unreachable; members outside the local network cannot be reached");
                         }
                     }
                     Proof::NoAnswer
@@ -366,7 +364,7 @@ impl Peers {
             return None;
         }
         if !self.accepts_from(&publisher) {
-            debug!(from = %from.name, "ignored builds signed by a node nothing is accepted from");
+            debug!(from = %from.name, "ignored builds signed by a member nothing is accepted from");
             return None;
         }
         // Unchanged manifests need no second signature check.
@@ -397,8 +395,8 @@ impl Peers {
                 .iter()
                 .find(|p| p.identity == publisher)
                 .map_or("?", |p| p.name.as_str());
-            info!(publisher = %publisher_name, paths = manifest.entries.len(), via = %from.name,
-                "learned what a publisher shares");
+            info!(member = %publisher_name, paths = manifest.entries.len(), via = %from.name,
+                "learned what a member publishes");
             seen.insert(key, manifest.version);
             let have = announcement.have.clone();
             let entry = Known {
@@ -453,7 +451,7 @@ impl Peers {
             match result {
                 Ok(announcements) => {
                     if state.failed_until.remove(&spec.identity).is_some() {
-                        info!(node = %spec.name, "node is reachable again");
+                        info!(member = %spec.name, "member is reachable again");
                     }
                     let mut have = Vec::new();
                     for announcement in announcements {
@@ -471,9 +469,9 @@ impl Peers {
                         .insert(spec.identity, now + RETRY_AFTER)
                         .is_none()
                     {
-                        info!(node = %spec.name, error = %e, "node is unreachable");
+                        info!(member = %spec.name, error = %e, "member is unreachable");
                     } else {
-                        debug!(node = %spec.name, error = %e, "node is still unreachable");
+                        debug!(member = %spec.name, error = %e, "member is still unreachable");
                     }
                 }
             }
@@ -564,12 +562,12 @@ impl Peers {
                     return Ok(Some((size, Box::pin(Guarded::new(reader, permit)))));
                 }
                 Ok(Some((size, _))) => {
-                    warn!(node = %spec.name, size, expected = entry.nar_size,
-                        "node offered a path with the wrong size; trying another");
+                    warn!(member = %spec.name, size, expected = entry.nar_size,
+                        "member offered a path with the wrong size; trying another");
                 }
-                Ok(None) => debug!(node = %spec.name, %hash, "node no longer has the path"),
+                Ok(None) => debug!(member = %spec.name, %hash, "member no longer has the path"),
                 Err(e) => {
-                    debug!(node = %spec.name, error = %e, "could not fetch from this node; trying another");
+                    debug!(member = %spec.name, error = %e, "could not fetch from this member; trying another");
                     last_error = Some(e);
                 }
             }
@@ -582,31 +580,27 @@ impl Peers {
         let index = self.index();
         let known = self.known();
         let state = self.state.lock().await;
-        let name_of = |id: &NodeIdentity| {
-            self.peers
-                .iter()
-                .find(|p| p.identity == *id)
-                .map_or_else(String::new, |p| p.name.clone())
-        };
         Status {
-            nodes: self
+            members: self
                 .peers
                 .iter()
-                .map(|spec| NodeStatus {
-                    name: spec.name.clone(),
-                    connected: state
-                        .conns
-                        .get(&spec.identity)
-                        .is_some_and(PeerConn::is_alive),
-                    offers: index.offers.get(&spec.identity).copied().unwrap_or(0),
-                })
-                .collect(),
-            publishers: known
-                .iter()
-                .map(|(id, k)| PublisherStatus {
-                    name: name_of(id),
-                    manifest_version: k.manifest.version,
-                    entries: k.manifest.entries.len(),
+                .map(|spec| {
+                    let published = known.get(&spec.identity).map(|k| &k.manifest.entries);
+                    MemberStatus {
+                        name: spec.name.clone(),
+                        connected: state
+                            .conns
+                            .get(&spec.identity)
+                            .is_some_and(PeerConn::is_alive),
+                        offers: index.offers.get(&spec.identity).copied().unwrap_or(0),
+                        publishes: published.map_or(0, Vec::len),
+                        accepted: published.map_or(0, |entries| {
+                            entries
+                                .iter()
+                                .filter(|e| name_matches(e.path.name(), &spec.accept))
+                                .count()
+                        }),
+                    }
                 })
                 .collect(),
             lighthouses: self

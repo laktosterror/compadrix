@@ -31,7 +31,6 @@ or not tested are listed at the end.
 |---|---|
 | member | A machine running compadrix in the default mode. |
 | lighthouse | A machine running compadrix in lighthouse mode: a relay with a public address. |
-| node | An entry in `services.compadrix.nodes`: another member this one trusts. |
 | publisher | The member that built a path and signed the manifest listing it. |
 | manifest | A publisher's signed list of the paths it shares. |
 
@@ -90,7 +89,7 @@ verify, so the proof cannot be replayed on another connection.
 ```nix
 # one file, imported by every member
 services.compadrix = {
-  nodes = {
+  members = {
     desktop = { key = "cpx1…"; accept = [ "myapp" "mytool" ]; };
     homelab = { key = "cpx1…"; accept = [ "mylib" ]; };
     laptop  = { key = "cpx1…"; };
@@ -102,10 +101,10 @@ services.compadrix = {
 - Nix configuration is the only source of truth. There are no rosters,
   invites or certificate authorities.
 - A member ignores its own entry, so the same file works on every machine.
-- Listing a node lets it connect. `accept` additionally names the packages
-  that are trusted when **that** node built and signed them. A name matches a
+- Listing a member lets it connect. `accept` additionally names the packages
+  that are trusted when **that** member built and signed them. A name matches a
   store path named exactly that or that followed by `-<anything>`; `*` is a
-  wildcard, and `[ "*" ]` accepts everything the node signs.
+  wildcard, and `[ "*" ]` accepts everything the member signs.
 - Matching is strict: a path is not let in for being a dependency of an
   accepted one.
 - Revoking or rotating a key is editing the line and redeploying.
@@ -138,14 +137,14 @@ Each member runs a binary cache for its local Nix on `127.0.0.1:37515`.
 1. Nix asks for `<hash>.narinfo`. The cache reports `Priority: 50`, which
    sorts after cache.nixos.org, so Nix only asks for paths upstream lacks and
    a publisher can never shadow an upstream path.
-2. The daemon asks every reachable node what it offers (at most every 30 s)
+2. The daemon asks every reachable member what it offers (at most every 30 s)
    and keeps, per publisher, the newest manifest whose signature verifies.
    Only entries whose name is accepted from that publisher are used.
 3. A miss is answered from memory. A hit is answered with a narinfo signed by
    a **local-only Nix key**, the only compadrix key Nix trusts. It is created
    on the machine and reaches Nix through
    `!include /var/lib/compadrix/nix.conf`.
-4. The NAR is streamed from any node that holds the path, zstd-compressed on
+4. The NAR is streamed from any member that holds the path, zstd-compressed on
    the wire and uncompressed on loopback. Nix checks it against the `NarHash`
    from the signed manifest.
 
@@ -182,7 +181,7 @@ by another member.
 
 ## Finding each other
 
-1. Known addresses from `nodes.<name>.addrs`, if any.
+1. Known addresses from `members.<name>.addrs`, if any.
 2. mDNS on the local network.
 3. A lighthouse: both members hold a connection to it, it relays their first
    packets, and iroh then tries to establish a direct path, staying on the
@@ -250,8 +249,8 @@ Members of different protocol versions do not talk to each other.
 
 | Party | Can | Cannot |
 |---|---|---|
-| A node with packages in `accept` | Supply paths with those names that upstream lacks. Nix cannot verify such paths, so it is trusted to build them. | Supply any other path, or replace one upstream provides. |
-| A node without `accept` | Connect, fetch, and pass on other publishers' builds. | Have anything it built accepted. |
+| A member with packages in `accept` | Supply paths with those names that upstream lacks. Nix cannot verify such paths, so it is trusted to build them. | Supply any other path, or replace one upstream provides. |
+| A member without `accept` | Connect, fetch, and pass on other publishers' builds. | Have anything it built accepted. |
 | A lighthouse | See who is online; refuse service. | Read or alter traffic. |
 | A stranger | Reach a member's socket through a lighthouse. | Get past the handshake. |
 

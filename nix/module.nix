@@ -78,6 +78,14 @@ let
   };
 in
 {
+  # `nodes` is the old name of `members`.
+  imports = [
+    (lib.mkRenamedOptionModule
+      [ "services" "compadrix" "nodes" ]
+      [ "services" "compadrix" "members" ]
+    )
+  ];
+
   options.services.compadrix =
     removeAttrs shared [ "nodeSettings" ]
     // {
@@ -263,8 +271,8 @@ in
 
     (mkIf (!isLighthouse) {
       warnings =
-        lib.optional (lib.any (n: n.publish) (lib.attrValues cfg.nodes))
-          "services.compadrix.nodes.<name>.publish is deprecated: list the accepted packages in `accept` (`accept = [ \"*\" ]` keeps the old behaviour).";
+        lib.optional (lib.any (n: n.publish) (lib.attrValues cfg.members))
+          "services.compadrix.members.<name>.publish is deprecated: list the accepted packages in `accept` (`accept = [ \"*\" ]` keeps the old behaviour).";
 
       # Nix asks the local daemon; the key it signs with never leaves this
       # machine and is picked up through the include below.
