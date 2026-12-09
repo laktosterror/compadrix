@@ -272,6 +272,10 @@ in
       nix.extraOptions = ''
         !include ${stateDir}/nix.conf
       '';
+      # The daemon runs as its own user and asks Nix about store paths and
+      # GC roots. On hosts that restrict `allowed-users` it must be let in;
+      # `extra-` appends to that list instead of replacing it.
+      nix.settings.extra-allowed-users = [ "compadrix" ];
 
       # So `compadrix publish` and friends find the daemon.
       environment.variables.COMPADRIX_HOOK_SOCKET = hookSocket;

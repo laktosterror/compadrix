@@ -42,6 +42,8 @@ let
       # No internet in the test network.
       nix.settings.substituters = pkgs.lib.mkForce [ ];
       nix.settings.narinfo-cache-negative-ttl = 0;
+      # A hardened host: only root may talk to the Nix daemon by default.
+      nix.settings.allowed-users = [ "root" ];
     };
 
   build = name: ''

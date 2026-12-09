@@ -195,6 +195,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | Lighthouse is behind a reverse proxy and unreachable | Members offer only hybrid post-quantum key exchange: X25519 + ML-KEM-1024, then the standard X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
 | Nix builds instead of fetching | The two machines want different store paths (compare `outPath`), the name is missing from `publish` or `accept`, or the publisher has not built it yet. |
 | It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
+| The journal says `could not publish … cannot open connection to remote store` | The Nix daemon turned the `compadrix` user away. The module adds it to `extra-allowed-users`; check that nothing overrides that on a host with a restricted `allowed-users`. |
 | `compadrix published` does not list a build | The path was substituted, not built, on that machine; or its name does not match `publish`. `compadrix publish <path>` shares it explicitly. |
 | A laptop does not share | On battery a member exits when idle and only shares while awake. It returns on mains power or when Nix next needs it. |
 
