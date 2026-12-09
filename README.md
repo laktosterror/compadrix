@@ -15,7 +15,9 @@ help of an optional lighthouse you host yourself.
 - **Power-aware.** A node stays up and shares on mains power; on battery it
   exits when idle and is woken on demand.
 
-See [DESIGN.md](DESIGN.md) for the design and its current implementation status.
+See [DESIGN.md](DESIGN.md) for the design and its current implementation status,
+and [HANDOVER.md](HANDOVER.md) for step-by-step installation instructions written
+for an agent.
 
 ## Quick start (NixOS)
 
