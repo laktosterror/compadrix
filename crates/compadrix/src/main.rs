@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 mod status;
 
 const DEFAULT_STATE_DIR: &str = "/var/lib/compadrix";
+const LIGHTHOUSE_STATE_DIR: &str = "/var/lib/compadrix-lighthouse";
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -35,8 +36,14 @@ enum Command {
     /// Paste the printed `cpx1…` string into `services.compadrix.members`
     /// on the hosts that should trust this one.
     Identity {
-        #[arg(long, env = "COMPADRIX_STATE_DIR", default_value = DEFAULT_STATE_DIR)]
-        state_dir: PathBuf,
+        /// Where the identity is kept. Defaults to the member's state
+        /// directory, or the lighthouse's with `--lighthouse`.
+        #[arg(long, env = "COMPADRIX_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Show the identity of the lighthouse running on this machine
+        /// (the one members pin as `lighthouses.<name>.key`).
+        #[arg(long)]
+        lighthouse: bool,
     },
     /// Create this host's identity and local Nix key without starting the
     /// daemon. Run once at boot, before the Nix daemon reads its config.
@@ -226,7 +233,20 @@ fn init_logging() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Identity { state_dir } => {
+        Command::Identity {
+            state_dir,
+            lighthouse,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(|| {
+                let own = Path::new(LIGHTHOUSE_STATE_DIR);
+                // A lighthouse set up before the roles were separate keeps
+                // its identity in the member's directory.
+                if lighthouse && own.join(IDENTITY_FILE).exists() {
+                    own.to_owned()
+                } else {
+                    PathBuf::from(DEFAULT_STATE_DIR)
+                }
+            });
             let secret = SecretIdentity::load_or_create(&state_dir.join(IDENTITY_FILE))
                 .with_context(|| format!("loading identity from {}", state_dir.display()))?;
             println!("{}", secret.identity());

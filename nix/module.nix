@@ -10,47 +10,51 @@ let
   cfg = config.services.compadrix;
   inherit (lib) mkOption mkIf mkMerge types;
   shared = import ./options.nix { inherit lib cfg; };
+  lh = cfg.lighthouse;
+
+  # A machine can be a member, a lighthouse, or both. Each role has its own
+  # service, state directory and identity.
+  runMember = cfg.member.enable;
+  runLighthouse = lh.enable;
+  publishes = cfg.publish != [ ];
 
   stateDir = "/var/lib/compadrix";
   hookSocket = "/run/compadrix-hook.sock";
-  credentialsDir = "/run/credentials/compadrix.service";
-  isLighthouse = cfg.mode == "lighthouse";
-  publishes = cfg.publish != [ ];
-  lh = cfg.lighthouse;
+  memberCredentials = "/run/credentials/compadrix.service";
+  lighthouseCredentials = "/run/credentials/compadrix-lighthouse.service";
 
-  # Secrets reach the unprivileged service through systemd credentials.
-  nodeTokens = lib.filterAttrs (_: l: l.tokenFile != null) cfg.lighthouses;
-  credentials =
-    lib.mapAttrsToList (name: l: "lighthouse-token-${name}:${l.tokenFile}") nodeTokens
-    ++ lib.optional (isLighthouse && lh.tokenFile != null) "relay-token:${lh.tokenFile}";
+  memberConfig = pkgs.writeText "compadrix.json" (
+    builtins.toJSON (
+      shared.nodeSettings {
+        inherit stateDir hookSocket;
+        # Secrets reach the unprivileged service through systemd credentials.
+        credential = name: _: "${memberCredentials}/${name}";
+      }
+    )
+  );
 
-  nodeSettings = shared.nodeSettings {
-    inherit stateDir hookSocket;
-    credential = name: _: "${credentialsDir}/${name}";
-  };
-
-  lighthouseSettings = {
-    mode = "lighthouse";
-    state_dir = stateDir;
-    lighthouse = {
-      http_bind = lh.httpBind;
-      max_connections_per_ip = lh.maxConnectionsPerIp;
-    }
-    // lib.optionalAttrs lh.tls.enable {
-      tls = {
-        cert = lh.tls.certFile;
-        key = lh.tls.keyFile;
-        https_bind = "[::]:${toString lh.tls.port}";
-        quic_bind = "[::]:${toString lh.tls.quicPort}";
+  lighthouseConfig = pkgs.writeText "compadrix-lighthouse.json" (
+    builtins.toJSON {
+      mode = "lighthouse";
+      state_dir = lh.stateDir;
+      lighthouse = {
+        http_bind = lh.httpBind;
+        max_connections_per_ip = lh.maxConnectionsPerIp;
+      }
+      // lib.optionalAttrs lh.tls.enable {
+        tls = {
+          cert = lh.tls.certFile;
+          key = lh.tls.keyFile;
+          https_bind = "[::]:${toString lh.tls.port}";
+          quic_bind = "[::]:${toString lh.tls.quicPort}";
+        };
+      }
+      // lib.optionalAttrs (lh.rateLimit != null) { rate_limit_bytes_per_sec = lh.rateLimit; }
+      // lib.optionalAttrs (lh.quota != null) { quota_bytes_per_day = lh.quota; }
+      // lib.optionalAttrs (lh.tokenFile != null) {
+        token_file = "${lighthouseCredentials}/relay-token";
       };
     }
-    // lib.optionalAttrs (lh.rateLimit != null) { rate_limit_bytes_per_sec = lh.rateLimit; }
-    // lib.optionalAttrs (lh.quota != null) { quota_bytes_per_day = lh.quota; }
-    // lib.optionalAttrs (lh.tokenFile != null) { token_file = "${credentialsDir}/relay-token"; };
-  };
-
-  configFile = pkgs.writeText "compadrix.json" (
-    builtins.toJSON (if isLighthouse then lighthouseSettings else nodeSettings)
   );
 
   hook = pkgs.writeShellScript "compadrix-post-build-hook" ''
@@ -103,10 +107,21 @@ in
         ];
         default = "member";
         description = ''
-          `member` is a node: it fetches builds, re-shares what it holds and
-          publishes its own builds of the packages in {option}`publish`.
-          `lighthouse` runs the relay / hole-punch coordinator and needs no
-          node configuration.
+          Older way to choose the role, together with {option}`enable`:
+          `enable = true` with `mode = "member"` is {option}`member.enable`,
+          and with `mode = "lighthouse"` is {option}`lighthouse.enable`.
+          Prefer the two switches; with them a machine can be both.
+        '';
+      };
+
+      member.enable = mkOption {
+        type = types.bool;
+        default = cfg.enable && cfg.mode == "member";
+        defaultText = lib.literalExpression ''enable && mode == "member"'';
+        description = ''
+          Run a member on this machine: it fetches builds from the other
+          members, re-shares what it holds, and publishes its own builds of
+          the packages in {option}`publish`.
         '';
       };
 
@@ -118,8 +133,7 @@ in
 
       idleTimeout = mkOption {
         type = types.nullOr types.ints.positive;
-        default = if cfg.mode == "lighthouse" then null else 300;
-        defaultText = lib.literalExpression ''if mode == "lighthouse" then null else 300'';
+        default = 300;
         description = ''
           Idle seconds after which the daemon exits, when {option}`stayAwake`
           allows it. Its sockets start it again on demand.
@@ -127,6 +141,27 @@ in
       };
 
       lighthouse = {
+        enable = mkOption {
+          type = types.bool;
+          default = cfg.enable && cfg.mode == "lighthouse";
+          defaultText = lib.literalExpression ''enable && mode == "lighthouse"'';
+          description = ''
+            Run a lighthouse on this machine: the relay that lets members on
+            different networks reach each other. Independent of
+            {option}`member.enable`; a machine can be both.
+          '';
+        };
+        stateDir = mkOption {
+          type = types.str;
+          default =
+            if cfg.enable && cfg.mode == "lighthouse" then "/var/lib/compadrix" else "/var/lib/compadrix-lighthouse";
+          defaultText = lib.literalExpression ''"/var/lib/compadrix-lighthouse"'';
+          description = ''
+            Where the lighthouse keeps its identity. A lighthouse set up with
+            the older `mode = "lighthouse"` keeps using `/var/lib/compadrix`,
+            so its identity does not change.
+          '';
+        };
         domain = mkOption {
           type = types.nullOr types.str;
           default = null;
@@ -201,7 +236,7 @@ in
       };
     };
 
-  config = mkIf cfg.enable (mkMerge [
+  config = mkIf (runMember || runLighthouse) (mkMerge [
     {
       users.users.compadrix = {
         isSystemUser = true;
@@ -211,6 +246,12 @@ in
       users.groups.compadrix = { };
 
       environment.systemPackages = [ cfg.package ];
+    }
+
+    (mkIf runMember {
+      warnings =
+        lib.optional (lib.any (n: n.publish) (lib.attrValues cfg.members))
+          "services.compadrix.members.<name>.publish is deprecated: list the accepted packages in `accept` (`accept = [ \"*\" ]` keeps the old behaviour).";
 
       # Create the identity and the local Nix key before anything needs them.
       systemd.services.compadrix-init = {
@@ -242,62 +283,41 @@ in
         // hardening;
       };
 
+      # Started at boot so the member shares what it has. When it exits
+      # (idle on battery) the sockets bring it back: Nix asking for a path,
+      # or a finished build to publish.
       systemd.services.compadrix = {
-        description = "compadrix ${cfg.mode}";
+        description = "compadrix member";
+        wantedBy = [ "multi-user.target" ];
         after = [
           "network-online.target"
           "compadrix-init.service"
+          "compadrix.socket"
         ];
         wants = [ "network-online.target" ];
-        requires = [ "compadrix-init.service" ];
-        # nix for store access.
-        path = [
-          config.nix.package
+        # The daemon gets its sockets from systemd and, as an unprivileged
+        # user, cannot create the hook socket itself: the socket unit must
+        # always be up first, also when both are restarted together.
+        requires = [
+          "compadrix-init.service"
+          "compadrix.socket"
         ];
+        # nix for store access.
+        path = [ config.nix.package ];
         serviceConfig = {
           Type = "notify";
-          ExecStart = "${lib.getExe cfg.package} daemon --config ${configFile}";
+          ExecStart = "${lib.getExe cfg.package} daemon --config ${memberConfig}";
           User = "compadrix";
           Group = "compadrix";
           StateDirectory = "compadrix";
           StateDirectoryMode = "0755";
-          LoadCredential = credentials;
+          LoadCredential = lib.mapAttrsToList (name: l: "lighthouse-token-${name}:${l.tokenFile}") (
+            lib.filterAttrs (_: l: l.tokenFile != null) cfg.lighthouses
+          );
           Restart = "on-failure";
           RestartSec = 5;
         }
         // hardening;
-      };
-    }
-
-    (mkIf (!isLighthouse) {
-      warnings =
-        lib.optional (lib.any (n: n.publish) (lib.attrValues cfg.members))
-          "services.compadrix.members.<name>.publish is deprecated: list the accepted packages in `accept` (`accept = [ \"*\" ]` keeps the old behaviour).";
-
-      # Nix asks the local daemon; the key it signs with never leaves this
-      # machine and is picked up through the include below.
-      nix.settings.extra-substituters = [ "http://127.0.0.1:${toString cfg.port}" ];
-      nix.extraOptions = ''
-        !include ${stateDir}/nix.conf
-      '';
-      # The daemon runs as its own user and asks Nix about store paths and
-      # GC roots. On hosts that restrict `allowed-users` it must be let in;
-      # `extra-` appends to that list instead of replacing it.
-      nix.settings.extra-allowed-users = [ "compadrix" ];
-
-      # So `compadrix publish` and friends find the daemon.
-      environment.variables.COMPADRIX_HOOK_SOCKET = hookSocket;
-
-      # Started at boot so the node shares what it has. When it exits (idle
-      # on battery) the sockets bring it back: Nix asking for a path, or a
-      # finished build to publish.
-      systemd.services.compadrix = {
-        wantedBy = [ "multi-user.target" ];
-        # The daemon gets its sockets from systemd and, as an unprivileged
-        # user, cannot create the hook socket itself: the socket unit must
-        # always be up first, also when both are restarted together.
-        requires = [ "compadrix.socket" ];
-        after = [ "compadrix.socket" ];
       };
       systemd.sockets.compadrix = {
         description = "compadrix sockets";
@@ -314,7 +334,21 @@ in
         };
       };
 
-      # Plugging in the charger brings a sleeping node back to share.
+      # Nix asks the local daemon; the key it signs with never leaves this
+      # machine and is picked up through the include below.
+      nix.settings.extra-substituters = [ "http://127.0.0.1:${toString cfg.port}" ];
+      nix.extraOptions = ''
+        !include ${stateDir}/nix.conf
+      '';
+      # The daemon runs as its own user and asks Nix about store paths and
+      # GC roots. On hosts that restrict `allowed-users` it must be let in;
+      # `extra-` appends to that list instead of replacing it.
+      nix.settings.extra-allowed-users = [ "compadrix" ];
+
+      # So `compadrix publish` and friends find the daemon.
+      environment.variables.COMPADRIX_HOOK_SOCKET = hookSocket;
+
+      # Plugging in the charger brings a sleeping member back to share.
       services.udev.extraRules = mkIf (cfg.stayAwake == "on-ac") ''
         SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="${config.systemd.package}/bin/systemctl start --no-block compadrix.service"
       '';
@@ -324,28 +358,47 @@ in
       );
     })
 
-    (mkIf (!isLighthouse && publishes) {
+    (mkIf (runMember && publishes) {
       nix.settings.post-build-hook = hook;
     })
 
-    (mkIf isLighthouse {
+    (mkIf runLighthouse {
       assertions = [
         {
           assertion = !lh.tls.enable || !lh.tls.acme || lh.domain != null;
           message = "services.compadrix.lighthouse.domain must be set to obtain a certificate.";
         }
+        {
+          assertion = lib.hasPrefix "/var/lib/" lh.stateDir;
+          message = "services.compadrix.lighthouse.stateDir must be a directory directly under /var/lib.";
+        }
       ];
 
-      systemd.services.compadrix = {
+      systemd.services.compadrix-lighthouse = {
+        description = "compadrix lighthouse";
         wantedBy = [ "multi-user.target" ];
-        serviceConfig.AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
-        serviceConfig.CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        serviceConfig = {
+          Type = "notify";
+          ExecStart = "${lib.getExe cfg.package} daemon --config ${lighthouseConfig}";
+          User = "compadrix";
+          Group = "compadrix";
+          StateDirectory = lib.removePrefix "/var/lib/" lh.stateDir;
+          StateDirectoryMode = "0755";
+          LoadCredential = lib.optional (lh.tokenFile != null) "relay-token:${lh.tokenFile}";
+          Restart = "on-failure";
+          RestartSec = 5;
+          AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+          CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+        }
+        // hardening;
       };
 
       security.acme.certs = mkIf (lh.tls.enable && lh.tls.acme) {
         ${lh.domain} = {
           group = "compadrix";
-          reloadServices = [ "compadrix.service" ];
+          reloadServices = [ "compadrix-lighthouse.service" ];
         };
       };
 

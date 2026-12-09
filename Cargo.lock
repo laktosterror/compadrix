@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "data-encoding",
  "postcard",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-crypto"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-daemon"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-net"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "async-compression",
  "compadrix-core",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-store"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",

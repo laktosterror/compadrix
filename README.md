@@ -31,13 +31,14 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
 1. Enable it everywhere and deploy once, so every host creates its identity:
 
    ```nix
-   services.compadrix.enable = true;
+   services.compadrix.member.enable = true;   # lighthouse.enable on a lighthouse
    ```
 
 2. On each host, read its identity:
 
    ```console
-   $ sudo compadrix identity
+   $ sudo compadrix identity                # on a member
+   $ sudo compadrix identity --lighthouse   # on a lighthouse
    cpx1…
    ```
 
@@ -59,25 +60,33 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
    }
    ```
 
-4. Configure each host. There are two modes: `member` (the default) and
-   `lighthouse`. A member publishes if it lists packages in `publish`:
+4. Configure each host. A machine can be a member, a lighthouse, or both. A
+   member publishes if it lists packages in `publish`:
 
    ```nix
-   # desktop / homelab: also build, sign and share these packages
+   # desktop: build, sign and share these packages
    services.compadrix = {
-     enable = true;
+     member.enable = true;
      publish = [ "myapp" "mytool" "mylib" ];
      openFirewall = true;
    };
 
    # laptop: fetch and re-share
-   services.compadrix = { enable = true; openFirewall = true; };
+   services.compadrix = { member.enable = true; openFirewall = true; };
 
-   # VPS: lighthouse — note: no members configured
+   # small VPS: lighthouse only — note: no members configured
    services.compadrix = {
-     enable = true;
-     mode = "lighthouse";
-     lighthouse.domain = "lh.example.net";
+     lighthouse.enable = true;
+     lighthouse.domain = "lh1.example.net";
+     openFirewall = true;
+   };
+
+   # always-on machine: member and lighthouse, keeps a copy of everything
+   services.compadrix = {
+     member.enable = true;
+     replicate = "always";
+     lighthouse.enable = true;
+     lighthouse.domain = "lh2.example.net";
      openFirewall = true;
    };
    ```
@@ -90,7 +99,7 @@ fetches it from a peer instead of compiling.
 
 | Command | Purpose |
 |---|---|
-| `compadrix identity` | Print this host's `cpx1…` identity (created on first use). |
+| `compadrix identity` | Print this host's member identity (created on first use). `--lighthouse` prints its lighthouse identity. |
 | `compadrix status` | Show this host, its lighthouses (live relay connection, identity) and the other members (direct or relayed, round-trip time, what they offer). Exits 2 when something needs attention; `--json` for scripts. On a lighthouse: its relay and identity service. |
 | `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |

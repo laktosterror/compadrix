@@ -64,19 +64,21 @@ compadrix.nixosModules.default
 Enable it on every member:
 
 ```nix
-services.compadrix.enable = true;
+services.compadrix.member.enable = true;
 ```
 
 and on the lighthouse, if there is one:
 
 ```nix
 services.compadrix = {
-  enable = true;
-  mode = "lighthouse";
+  lighthouse.enable = true;
   lighthouse.domain = "lh.example.net";   # the owner's DNS name
   openFirewall = true;
 };
 ```
+
+A machine can be both: set `member.enable` and `lighthouse.enable` together.
+A group can also have more than one lighthouse; members then list all of them.
 
 The lighthouse takes its certificate from `security.acme` for that domain, so
 `security.acme.acceptTerms`, a contact address and a working challenge method
@@ -90,10 +92,13 @@ machine; that is expected.
 Then read the identity of every machine, lighthouse included:
 
 ```console
-$ sudo compadrix identity
+```console
+$ sudo compadrix identity                # on a member
+$ sudo compadrix identity --lighthouse   # on a lighthouse
 cpx1…
 ```
 
+A machine that is both has two identities, one per role. Read both.
 Record each string next to the machine's name.
 
 ## Phase 2 — declare trust and roles
@@ -131,7 +136,7 @@ On each machine that builds packages for the others, name them:
 
 ```nix
 services.compadrix = {
-  enable = true;
+  member.enable = true;
   publish = [ "myapp" "mytool" ];
   openFirewall = true;
 };
@@ -140,7 +145,7 @@ services.compadrix = {
 On machines that only fetch and re-share:
 
 ```nix
-services.compadrix = { enable = true; openFirewall = true; };
+services.compadrix = { member.enable = true; openFirewall = true; };
 ```
 
 Every name in a machine's `publish` list should appear in that machine's
@@ -194,6 +199,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | A member shows `not connected` | It is off or asleep, the firewall blocks UDP 37516, or (across networks) the lighthouse is unreachable. |
 | Lighthouse shows `identity  MISMATCH` | The pinned `key` is not the lighthouse's identity. Re-read it with `compadrix identity` on the lighthouse. |
 | Lighthouse shows `relay  not connected, retrying` | This member has no live connection to the lighthouse; the line shows the last error. Right after the daemon starts this can take a while. If it persists: DNS, certificate or firewall. TCP 443 and UDP 7842 must reach it. |
+| Looking for the lighthouse's log | The lighthouse runs as `compadrix-lighthouse.service` (`journalctl -u compadrix-lighthouse`); the member is `compadrix.service`. |
 | Lighthouse identity is not `verified` | `compadrix status` says why after the identity state, and the journal logs the same text once when the check first fails and again whenever the reason changes. On the lighthouse, the journal says `identity service ready` once members can verify it. |
 | Lighthouse shows `relay  connected` but `identity  no answer` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
 | Lighthouse is behind a reverse proxy and unreachable | Members offer only hybrid post-quantum key exchange: X25519 + ML-KEM-1024, then the standard X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |

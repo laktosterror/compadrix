@@ -34,12 +34,19 @@ or not tested are listed at the end.
 | publisher | The member that built a path and signed the manifest listing it. |
 | manifest | A publisher's signed list of the paths it shares. |
 
-## Modes
+## Roles
 
-| Mode | Behaviour |
-|---|---|
-| `member` (default) | Fetches builds from other members, re-shares every published path it holds, and publishes its own builds of the packages in `publish`. |
-| `lighthouse` | Runs the relay. Has no member configuration and never sees plaintext. |
+A machine runs either role or both. Each role is its own service with its own
+state directory and identity.
+
+| Role | Switch | Behaviour |
+|---|---|---|
+| member | `member.enable` | Fetches builds from other members, re-shares every published path it holds, and publishes its own builds of the packages in `publish`. |
+| lighthouse | `lighthouse.enable` | Runs the relay. Has no member configuration and never sees plaintext. |
+
+A machine that is both is a natural always-on hub: with `replicate = "always"`
+it keeps a copy of every accepted build and is reachable through its own
+lighthouse. The older `enable = true` with `mode` still selects one role.
 
 ## Cryptography
 
@@ -205,12 +212,16 @@ by another member.
 
 ```nix
 services.compadrix = {
-  enable = true;
-  mode = "lighthouse";
+  lighthouse.enable = true;
   lighthouse.domain = "lh.example.net";
   openFirewall = true;
 };
 ```
+
+A group can have several lighthouses. Members list all of them, connect to
+one, and dial each other through whichever a member is on. If a lighthouse
+goes away, members that were connected to it move to another within about a
+minute; members already on another one are unaffected.
 
 - An embedded iroh relay. It routes by endpoint id, coordinates hole punching
   and forwards end-to-end encrypted packets. It has no list of members.
@@ -252,7 +263,7 @@ Members of different protocol versions do not talk to each other.
 
 | Command | Purpose |
 |---|---|
-| `compadrix identity` | Print this machine's `cpx1…` identity. |
+| `compadrix identity` | Print this machine's member identity; `--lighthouse` prints its lighthouse identity. |
 | `compadrix status` | Show this host, its lighthouses and the other members; `--json` for scripts. |
 | `compadrix publish <path>…` | Publish store paths, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
@@ -276,6 +287,9 @@ Members of different protocol versions do not talk to each other.
   runs over real QUIC, a lighthouse with TLS, pinning, tokens and quotas.
 - Against real Nix: `nix copy` from a member's local cache accepts a path
   with the local key trusted and rejects it otherwise.
+- Two lighthouses: a member reaches members connected to either one, and
+  members move to the remaining lighthouse when one goes away (about 50 s
+  when both were on the one that left).
 - A NixOS VM test with a lighthouse and three members: publishing by build
   hook, fetching through a pinned, token-protected lighthouse, accept lists,
   re-sharing after the publisher is switched off, idle exit and wake-up,
