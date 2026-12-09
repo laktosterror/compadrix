@@ -12,7 +12,7 @@ use std::{
 };
 
 use compadrix_core::{
-    Manifest, ManifestEntry, StoreHash, StorePath,
+    Manifest, ManifestEntry, NodeIdentity, StoreHash, StorePath,
     wire::{Announcement, DOMAIN_MANIFEST, SignedManifest},
 };
 use compadrix_crypto::SecretIdentity;
@@ -62,6 +62,8 @@ impl Handler for Versioned {
     async fn nar(&self, _hash: StoreHash) -> Option<(u64, NarReader)> {
         Some((4, Box::pin(Cursor::new(b"data".to_vec()))))
     }
+
+    async fn notified(&self, _from: NodeIdentity) {}
 }
 
 struct Setup {

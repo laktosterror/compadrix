@@ -49,6 +49,12 @@ pub struct Config {
     /// Concurrent NAR downloads.
     #[serde(default = "default_max_downloads")]
     pub max_downloads: usize,
+    /// When to fetch a copy of builds other members announce.
+    #[serde(default)]
+    pub replicate: crate::power::Replicate,
+    /// Package name patterns to copy. Empty: everything accepted.
+    #[serde(default)]
+    pub replicate_only: Vec<String>,
     /// When to keep running although idle.
     #[serde(default)]
     pub stay_awake: crate::power::StayAwake,

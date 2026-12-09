@@ -81,6 +81,14 @@ pub trait Store: Send + Sync + 'static {
         roots_dir: &Path,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Bring `path` into the local store through Nix's configured
+    /// substituters and keep it with a GC root inside `roots_dir`.
+    fn replicate(
+        &self,
+        path: &StorePath,
+        roots_dir: &Path,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// The subset of `paths` that is valid in the local store.
     fn valid_paths(
         &self,

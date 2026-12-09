@@ -106,6 +106,8 @@ fetches it from a peer instead of compiling.
 | `members.<name>.accept` | `[ ]` | Packages accepted when that node built them. `*` is a wildcard. |
 | `keepGenerations` | `null` | Keep only the newest N builds per package. |
 | `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
+| `replicate` | `on-ac` | Fetch a copy of builds other members announce: `off`, `on-ac` or `always`. |
+| `replicateOnly` | `[ ]` | Package names to copy; empty copies everything accepted. |
 | `stayAwake` | `on-ac` | Stay up and share on mains power; exit when idle on battery. `always` and `never` override. |
 | `idleTimeout` | `300` | Idle seconds before a node on battery exits. |
 | `lighthouses.<name>.key` | `null` | Pin the lighthouse's identity. |

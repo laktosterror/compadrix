@@ -201,6 +201,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
 | The journal says `could not publish … cannot open connection to remote store` | The Nix daemon turned the `compadrix` user away. The module adds it to `extra-allowed-users`; check that nothing overrides that on a host with a restricted `allowed-users`. |
 | `compadrix published` does not list a build | The path was substituted, not built, on that machine; or its name does not match `publish`. `compadrix publish <path>` shares it explicitly. |
+| A build is not copied to another member unasked | That member was not running or not reachable when the build was published, is on battery (`replicate = "on-ac"`), or does not list the package under `accept` for the builder. It still fetches on demand. |
 | A laptop does not share | On battery a member exits when idle and only shares while awake. It returns on mains power or when Nix next needs it. |
 
 For more detail in the journal, set

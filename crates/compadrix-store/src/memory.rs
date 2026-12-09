@@ -16,6 +16,7 @@ pub struct MemoryStore {
     paths: Mutex<HashMap<StorePath, (PathInfo, Vec<u8>)>>,
     upstream: Mutex<HashSet<StorePath>>,
     roots: Mutex<HashSet<StorePath>>,
+    replicated: Mutex<HashSet<StorePath>>,
 }
 
 impl MemoryStore {
@@ -29,6 +30,15 @@ impl MemoryStore {
         if let Ok(mut upstream) = self.upstream.lock() {
             upstream.insert(path);
         }
+    }
+
+    /// Paths this store was asked to fetch a copy of.
+    #[must_use]
+    pub fn replicated(&self) -> HashSet<StorePath> {
+        self.replicated
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default()
     }
 
     /// Paths that currently have a GC root.
@@ -88,6 +98,13 @@ impl Store for MemoryStore {
     async fn remove_root(&self, path: &StorePath, _roots_dir: &Path) -> Result<(), StoreError> {
         if let Ok(mut roots) = self.roots.lock() {
             roots.remove(path);
+        }
+        Ok(())
+    }
+
+    async fn replicate(&self, path: &StorePath, _roots_dir: &Path) -> Result<(), StoreError> {
+        if let Ok(mut replicated) = self.replicated.lock() {
+            replicated.insert(path.clone());
         }
         Ok(())
     }

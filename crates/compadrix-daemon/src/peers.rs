@@ -590,6 +590,72 @@ impl Peers {
         state.refreshed = Some(Instant::now());
     }
 
+    /// Ask every member again right away, whatever the age of the index.
+    pub async fn refresh_now(&self) {
+        self.state.lock().await.refreshed = None;
+        self.refresh().await;
+    }
+
+    /// The builds `publisher` currently publishes that this member accepts.
+    #[must_use]
+    pub fn accepted_from(&self, publisher: &NodeIdentity) -> Vec<ManifestEntry> {
+        let Some(spec) = self.peers.iter().find(|p| p.identity == *publisher) else {
+            return Vec::new();
+        };
+        self.known().get(publisher).map_or_else(Vec::new, |known| {
+            known
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| name_matches(e.path.name(), &spec.accept))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The configured name of a member.
+    #[must_use]
+    pub fn name_of(&self, member: &NodeIdentity) -> String {
+        self.peers
+            .iter()
+            .find(|p| p.identity == *member)
+            .map_or_else(|| "?".to_owned(), |p| p.name.clone())
+    }
+
+    /// Tell every member that can be reached right now that this member's
+    /// published builds changed. Members that are away find out when they
+    /// next ask. Returns how many were told.
+    pub async fn announce_change(&self) -> usize {
+        // Members on other networks are reached through a lighthouse, which
+        // must have proven itself first. This member may not have had a
+        // reason to check yet.
+        {
+            let mut state = self.state.lock().await;
+            if !self.lighthouses.is_empty() {
+                self.node.wait_online(RELAY_STARTUP_WAIT).await;
+            }
+            self.check_lighthouses(&mut state).await;
+        }
+        let mut told = 0;
+        for spec in &self.peers {
+            let attempt = async {
+                let conn = {
+                    let mut state = self.state.lock().await;
+                    self.conn(&mut state, spec).await?
+                };
+                conn.notify().await
+            };
+            match tokio::time::timeout(REFRESH_TIMEOUT, attempt).await {
+                Ok(Ok(())) => told += 1,
+                Ok(Err(e)) => {
+                    debug!(member = %spec.name, error = %e, "could not announce a new build")
+                }
+                Err(_) => debug!(member = %spec.name, "could not announce a new build: timed out"),
+            }
+        }
+        told
+    }
+
     /// Find the verified manifest entry for a store hash that some
     /// reachable node can serve.
     pub async fn lookup(&self, hash: StoreHash) -> Option<Arc<ManifestEntry>> {

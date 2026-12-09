@@ -16,6 +16,7 @@ use crate::{
     activity::{Activity, Guarded},
     peers::Peers,
     publisher::Publisher,
+    replicate::Replicator,
 };
 
 /// How long the answer to "which of these paths do I hold" is reused.
@@ -28,6 +29,7 @@ pub struct Sharing<S> {
     peers: Arc<Peers>,
     store: Arc<S>,
     activity: Activity,
+    replicator: Arc<Replicator<S>>,
     /// Per publisher: manifest version, when checked, hashes held.
     have: Mutex<HaveCache>,
 }
@@ -44,12 +46,14 @@ impl<S: Store> Sharing<S> {
         peers: Arc<Peers>,
         store: Arc<S>,
         activity: Activity,
+        replicator: Arc<Replicator<S>>,
     ) -> Self {
         Self {
             publisher,
             peers,
             store,
             activity,
+            replicator,
             have: Mutex::default(),
         }
     }
@@ -86,6 +90,14 @@ impl<S: Store> Sharing<S> {
 }
 
 impl<S: Store> Handler for Sharing<S> {
+    async fn notified(&self, from: NodeIdentity) {
+        // A copy fetched here makes the held paths change: forget the cache.
+        if let Ok(mut have) = self.have.lock() {
+            have.clear();
+        }
+        self.replicator.announced(from);
+    }
+
     async fn announcements(&self) -> Vec<Announcement> {
         let _guard = self.activity.guard();
         let mut out = Vec::new();

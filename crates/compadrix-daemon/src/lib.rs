@@ -7,6 +7,7 @@ pub mod meter;
 pub mod peers;
 pub mod power;
 pub mod publisher;
+pub mod replicate;
 pub mod share;
 pub mod substituter;
 
@@ -26,6 +27,7 @@ use crate::{
     config::{Config, Mode, read_secret_file},
     peers::{LighthouseSpec, PeerSettings, PeerSpec, Peers},
     publisher::{Publisher, PublisherSettings},
+    replicate::{ReplicateSettings, Replicator},
     share::Sharing,
     substituter::App,
 };
@@ -281,6 +283,22 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
             publisher.clone(),
             activity.clone(),
         ));
+        // Tell the members that are up whenever the published builds
+        // change, so they can take a copy while this one is still here.
+        let (changed, announcing, busy) = (publisher.changed(), peers.clone(), activity.clone());
+        tasks.spawn(async move {
+            loop {
+                changed.notified().await;
+                let _guard = busy.guard();
+                let told = announcing.announce_change().await;
+                if told > 0 {
+                    info!(
+                        members = told,
+                        "announced the change to the members that are up"
+                    );
+                }
+            }
+        });
         Some(publisher)
     };
 
@@ -291,11 +309,23 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         }
         None => Arc::new(Vec::new),
     };
+    let replicator = Arc::new(Replicator::new(
+        store.clone(),
+        peers.clone(),
+        activity.clone(),
+        ReplicateSettings {
+            policy: config.replicate,
+            only: config.replicate_only.clone(),
+            power_supplies: config.power_supplies.clone(),
+            state_dir: config.state_dir.clone(),
+        },
+    ));
     let sharing = Arc::new(Sharing::new(
         publisher,
         peers.clone(),
         store,
         activity.clone(),
+        replicator,
     ));
     let serving = node.clone();
     tasks.spawn(async move { serving.serve(sharing).await });

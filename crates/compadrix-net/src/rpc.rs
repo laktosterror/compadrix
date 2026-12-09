@@ -21,6 +21,10 @@ pub trait Handler: Send + Sync + 'static {
 
     /// Open the NAR of a path this node offers; `None` if it does not.
     fn nar(&self, hash: StoreHash) -> impl Future<Output = Option<(u64, NarReader)>> + Send;
+
+    /// `from` says its list of published builds changed. Must return
+    /// quickly; any follow-up work happens in the background.
+    fn notified(&self, from: NodeIdentity) -> impl Future<Output = ()> + Send;
 }
 
 /// Serve requests from an authenticated peer until the connection closes.
@@ -32,7 +36,7 @@ pub(crate) async fn serve_connection<H: Handler>(
     while let Ok((send, recv)) = conn.accept_bi().await {
         let handler = handler.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(send, recv, &*handler).await {
+            if let Err(e) = handle(send, recv, &*handler, peer).await {
                 debug!(?peer, error = %e, "request from peer failed");
             }
         });
@@ -44,9 +48,14 @@ async fn handle<H: Handler>(
     mut send: SendStream,
     mut recv: RecvStream,
     handler: &H,
+    peer: NodeIdentity,
 ) -> Result<(), NetError> {
     let request: Request = frame::read(&mut recv, MAX_REQUEST_FRAME).await?;
     match request {
+        Request::Notify => {
+            handler.notified(peer).await;
+            frame::write(&mut send, &()).await?;
+        }
         Request::Announcements => {
             frame::write(&mut send, &handler.announcements().await).await?;
         }

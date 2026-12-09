@@ -43,6 +43,8 @@ impl Handler for TestHandler {
             Box::pin(Cursor::new(self.nar.clone())),
         ))
     }
+
+    async fn notified(&self, _from: NodeIdentity) {}
 }
 
 fn manifest(nar: &[u8]) -> Manifest {

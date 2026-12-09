@@ -169,6 +169,12 @@ impl Store for NixCli {
         }
     }
 
+    async fn replicate(&self, path: &StorePath, roots_dir: &Path) -> Result<(), StoreError> {
+        // Realising a path Nix does not have makes it substitute it, and the
+        // local compadrix cache is one of its substituters.
+        self.add_root(path, roots_dir).await
+    }
+
     async fn valid_paths(&self, paths: &[StorePath]) -> Result<Vec<StorePath>, StoreError> {
         // A directory can exist before Nix has finished and registered it,
         // so existence only narrows the candidates.

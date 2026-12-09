@@ -116,6 +116,8 @@ pub struct Publisher<S> {
     current: RwLock<Arc<Current>>,
     /// Remembered answers from upstream caches.
     upstream_cache: Mutex<HashMap<StoreHash, bool>>,
+    /// Signalled whenever the published builds change.
+    changed: Arc<tokio::sync::Notify>,
     /// Serialises changes.
     write_lock: tokio::sync::Mutex<()>,
 }
@@ -173,6 +175,7 @@ impl<S: Store> Publisher<S> {
             secret,
             settings,
             upstream_cache: Mutex::default(),
+            changed: Arc::default(),
             write_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -187,6 +190,12 @@ impl<S: Store> Publisher<S> {
     #[must_use]
     pub fn manifest(&self) -> Manifest {
         self.current().manifest.clone()
+    }
+
+    /// Fires each time the published builds change.
+    #[must_use]
+    pub fn changed(&self) -> Arc<tokio::sync::Notify> {
+        self.changed.clone()
     }
 
     #[must_use]
@@ -357,6 +366,7 @@ impl<S: Store> Publisher<S> {
             Ok(mut slot) => *slot = signed,
             Err(poisoned) => *poisoned.into_inner() = signed,
         }
+        self.changed.notify_one();
         Ok((added, removed))
     }
 

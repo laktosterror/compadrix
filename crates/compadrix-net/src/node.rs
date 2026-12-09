@@ -434,6 +434,23 @@ impl PeerConn {
             .map_err(|_| NetError::Timeout("announcements"))?
     }
 
+    /// Tell the peer that this member's list of published builds changed.
+    pub async fn notify(&self) -> Result<(), NetError> {
+        let run = async {
+            let (mut send, mut recv) = self
+                .conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::write(&mut send, &Request::Notify).await?;
+            send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::read::<_, ()>(&mut recv, 16).await
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, run)
+            .await
+            .map_err(|_| NetError::Timeout("notify"))?
+    }
+
     /// Open a NAR. Returns the decompressed stream, capped at the size the
     /// peer announced, or `None` if the peer does not publish `hash`.
     pub async fn nar(&self, hash: StoreHash) -> Result<Option<(u64, NarReader)>, NetError> {

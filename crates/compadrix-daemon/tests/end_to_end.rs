@@ -122,13 +122,13 @@ async fn publish_and_substitute() {
     let pub_dir = TempDir::new("pub");
     let cli_dir = TempDir::new("cli");
     let (pub_id, cli_id) = (identity(&pub_dir.0), identity(&cli_dir.0));
-    let pub_quic = free_udp();
+    let (pub_quic, cli_quic) = (free_udp(), free_udp());
     let (pub_http, cli_http) = (free_tcp(), free_tcp());
 
-    // One shared node list, exactly as the NixOS module would render it.
+    // One shared member list, exactly as the NixOS module would render it.
     let nodes = serde_json::json!({
         "desktop": { "key": pub_id.to_string(), "accept": ["myapp"], "addrs": [pub_quic] },
-        "laptop":  { "key": cli_id.to_string() },
+        "laptop":  { "key": cli_id.to_string(), "addrs": [cli_quic] },
     });
     let pub_cfg = Config::from_json(
         &serde_json::json!({
@@ -140,8 +140,8 @@ async fn publish_and_substitute() {
     .unwrap();
     let cli_cfg = Config::from_json(
         &serde_json::json!({
-            "mode": "member", "state_dir": cli_dir.0, "listen": cli_http,
-            "members": nodes, "mdns": false,
+            "mode": "member", "state_dir": cli_dir.0, "listen": cli_http, "bind": cli_quic,
+            "members": nodes, "mdns": false, "replicate": "always",
         })
         .to_string(),
     )
@@ -160,7 +160,8 @@ async fn publish_and_substitute() {
     let cancel = CancellationToken::new();
     let hook_socket = pub_cfg.hook_socket();
     let pub_task = tokio::spawn(run(pub_cfg, store, cancel.clone()));
-    let cli_task = tokio::spawn(run(cli_cfg, Arc::new(MemoryStore::new()), cancel.clone()));
+    let cli_store = Arc::new(MemoryStore::new());
+    let cli_task = tokio::spawn(run(cli_cfg, cli_store.clone(), cancel.clone()));
     wait_for(pub_http).await;
     wait_for(cli_http).await;
 
@@ -173,6 +174,23 @@ async fn publish_and_substitute() {
     assert_eq!((reply.published, reply.errors.len()), (2, 0));
     // Publishing again is a no-op.
     assert_eq!(hook(&hook_socket, &[APP], false).await.published, 0);
+
+    // The laptop is up, so it is told and takes a copy of what it accepts
+    // from the desktop without its Nix ever asking: the build and its
+    // dependency, not the upstream path.
+    let wanted: std::collections::HashSet<StorePath> =
+        [APP, DEPS].iter().map(|p| p.parse().unwrap()).collect();
+    for _ in 0..100 {
+        if cli_store.replicated() == wanted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        cli_store.replicated(),
+        wanted,
+        "the laptop should copy the published build"
+    );
 
     // Poll: the client index is cached for a short while once fetched.
     let mut narinfo = String::new();
@@ -413,4 +431,62 @@ async fn a_node_reshares_what_it_fetched() {
     cancel.cancel();
     a_task.await.unwrap().unwrap();
     b_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_copies_when_replication_is_off() {
+    let (pub_dir, cli_dir) = (TempDir::new("norep-pub"), TempDir::new("norep-cli"));
+    let (pub_id, cli_id) = (identity(&pub_dir.0), identity(&cli_dir.0));
+    let (pub_quic, cli_quic) = (free_udp(), free_udp());
+    let (pub_http, cli_http) = (free_tcp(), free_tcp());
+    let members = serde_json::json!({
+        "desktop": { "key": pub_id.to_string(), "accept": ["*"], "addrs": [pub_quic] },
+        "laptop":  { "key": cli_id.to_string(), "addrs": [cli_quic] },
+    });
+    let config = |dir: &Path, http: SocketAddr, quic: SocketAddr, replicate: &str| {
+        Config::from_json(
+            &serde_json::json!({
+                "mode": "member", "state_dir": dir, "listen": http, "bind": quic,
+                "members": members, "publish": ["myapp"], "mdns": false,
+                "upstream_caches": [], "replicate": replicate,
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let pub_store = Arc::new(MemoryStore::new());
+    pub_store.insert(info(APP, &[], &[]), b"app".to_vec());
+    let cli_store = Arc::new(MemoryStore::new());
+
+    let pub_cfg = config(&pub_dir.0, pub_http, pub_quic, "off");
+    let hook_socket = pub_cfg.hook_socket();
+    let cancel = CancellationToken::new();
+    let pub_task = tokio::spawn(run(pub_cfg, pub_store, cancel.clone()));
+    let cli_task = tokio::spawn(run(
+        config(&cli_dir.0, cli_http, cli_quic, "off"),
+        cli_store.clone(),
+        cancel.clone(),
+    ));
+    wait_for(pub_http).await;
+    wait_for(cli_http).await;
+
+    assert_eq!(hook(&hook_socket, &[APP], false).await.published, 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        cli_store.replicated().is_empty(),
+        "replicate = off must not copy"
+    );
+
+    // Fetching on demand still works.
+    let app: StorePath = APP.parse().unwrap();
+    assert_eq!(
+        http_get(cli_http, &format!("/{}.narinfo", app.hash()))
+            .await
+            .0,
+        200
+    );
+
+    cancel.cancel();
+    pub_task.await.unwrap().unwrap();
+    cli_task.await.unwrap().unwrap();
 }

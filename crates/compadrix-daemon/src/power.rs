@@ -5,6 +5,32 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+/// When a member fetches a copy of builds that others announce, so it can
+/// serve them after the builder has gone away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Replicate {
+    /// Never copy unasked; fetch only what the local Nix needs.
+    Off,
+    /// Copy while on mains power.
+    #[default]
+    OnAc,
+    /// Always copy.
+    Always,
+}
+
+impl Replicate {
+    /// Whether to copy an announced build right now.
+    #[must_use]
+    pub fn wanted(self, power_supplies: &Path) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Always => true,
+            Self::OnAc => !on_battery(power_supplies),
+        }
+    }
+}
+
 /// When the daemon keeps running although nothing is happening.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]

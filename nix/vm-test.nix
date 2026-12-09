@@ -108,6 +108,7 @@ pkgs.testers.runNixOSTest {
     services.compadrix = {
       stayAwake = "never";
       idleTimeout = 10;
+      replicate = "off";
     };
   };
 
@@ -136,9 +137,11 @@ pkgs.testers.runNixOSTest {
         publisher.fail("compadrix published | grep -q myapp-tools")
         publisher.succeed("compadrix published | grep -q myapp-0.1.0")
 
-    with subtest("a node substitutes through the pinned lighthouse"):
-        client.fail(f"test -e {out}")
-        client.wait_until_succeeds(f"nix-store --realise {out}", timeout=180)
+    with subtest("a member that is up copies a published build unasked, through the pinned lighthouse"):
+        # Nobody asks for it on the client: the publisher announces the
+        # build and the client fetches and keeps a copy.
+        client.wait_until_succeeds(f"test -e {out}", timeout=180)
+        client.succeed("ls /var/lib/compadrix/replicas/*/ | grep -q myapp-0.1.0")
         client.succeed(f"grep -q 'hello from myapp' {out}")
         status = client.succeed("compadrix status --json")
         print(status)
@@ -146,7 +149,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("unpublished builds are not shared"):
         client.fail(f"nix-store --realise {other}")
-        client.fail(f"nix-store --realise {tools}")
+        # The withdrawn build: asked for on the member that keeps no copies.
+        client2.wait_for_unit("compadrix-init.service")
+        client2.fail(f"nix-store --realise {tools}")
 
     with subtest("a published build outside the accept list is not fetched"):
         # The publisher shares it explicitly, but nodes accept only myapp.

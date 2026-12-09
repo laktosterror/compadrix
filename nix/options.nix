@@ -151,6 +151,32 @@ in
 
 
 
+  replicate = mkOption {
+    type = types.enum [
+      "off"
+      "on-ac"
+      "always"
+    ];
+    default = "on-ac";
+    description = ''
+      When this member fetches a copy of builds that other members announce,
+      so it has them already and can serve them after the builder has gone
+      away. `on-ac` copies while on mains power; `off` only fetches what the
+      local Nix asks for. Only builds accepted from the announcing member are
+      copied, and copies are dropped when it withdraws them.
+    '';
+  };
+
+  replicateOnly = mkOption {
+    type = types.listOf types.str;
+    default = [ ];
+    example = [ "myapp" ];
+    description = ''
+      Package names to copy. Empty copies everything accepted. Use it to
+      leave out large artifacts such as `myapp-deps`.
+    '';
+  };
+
   stayAwake = mkOption {
     type = types.enum [
       "on-ac"
@@ -202,6 +228,8 @@ in
     // {
       bind = "0.0.0.0:${toString cfg.peerPort}";
       stay_awake = cfg.stayAwake;
+      replicate = cfg.replicate;
+      replicate_only = cfg.replicateOnly;
     }
     // lib.optionalAttrs (cfg.idleTimeout != null) { idle_timeout_secs = cfg.idleTimeout; };
 }

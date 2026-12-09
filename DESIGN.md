@@ -164,6 +164,20 @@ checks the publisher's signature and Nix checks the content, so the member
 that delivers the bytes needs no trust for them. A build therefore stays
 available while any member that has it is up, even if its publisher is not.
 
+## Copies
+
+When a member publishes or withdraws a build it tells every member it can
+reach at that moment. A member that is told, and whose `replicate` setting
+allows it (`on-ac` by default: only on mains power), asks its own Nix to
+fetch the builds it accepts from that publisher and pins them with a GC root.
+It then holds the build: it is already in the store when needed there, and
+it can be served after the builder has gone away. Copies of builds the
+publisher withdraws are unpinned.
+
+This only ever speeds things up. A member that was away is not told and
+fetches on demand as described above. `replicateOnly` limits copying to
+named packages, for example to leave out large build artifacts.
+
 ## Staying up
 
 `stayAwake` decides when an idle member keeps running:
@@ -256,6 +270,8 @@ Members of different protocol versions do not talk to each other.
 
 ## Tested
 
+- Copying announced builds is tested between members in-process and in the
+  VM test.
 - Unit and integration tests for every crate, including two- and three-member
   runs over real QUIC, a lighthouse with TLS, pinning, tokens and quotas.
 - Against real Nix: `nix copy` from a member's local cache accepts a path

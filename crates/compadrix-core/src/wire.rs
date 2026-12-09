@@ -48,6 +48,9 @@ pub enum Request {
     /// Reply: one [`NarHeader`] frame, then (if found) the zstd-compressed
     /// NAR until the stream ends.
     Nar { hash: StoreHash },
+    /// "My list of published builds changed." A hint, so members that are
+    /// up can fetch a copy right away. Reply: an empty frame.
+    Notify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

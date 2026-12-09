@@ -63,6 +63,8 @@ impl Handler for EmptyPublisher {
     async fn nar(&self, _hash: StoreHash) -> Option<(u64, NarReader)> {
         Some((0, Box::pin(Cursor::new(Vec::new()))))
     }
+
+    async fn notified(&self, _from: NodeIdentity) {}
 }
 
 fn plain_config() -> LighthouseConfig {
