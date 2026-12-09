@@ -96,6 +96,9 @@ pub struct LighthouseStatus {
     /// it will be asked again) or `mismatch` (it holds a different key and
     /// is not used).
     pub identity: &'static str,
+    /// Why the identity is not verified, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -114,6 +117,35 @@ enum Proof {
     NoAnswer,
     /// It answered, but it is not the lighthouse we pinned.
     Rejected,
+}
+
+/// Turn a failed identity check into a verdict and a plain explanation.
+/// `connected` is whether this member holds a connection to the lighthouse.
+fn explain_failed_proof(connected: bool, error: &NetError) -> (Proof, &'static str) {
+    match error {
+        NetError::Untrusted => (
+            Proof::Rejected,
+            "it answered with a different key than the one pinned in `lighthouses.<name>.key`",
+        ),
+        NetError::Handshake(_) => (
+            Proof::Rejected,
+            "it holds the pinned key but its proof did not verify (corrupted, or a different compadrix version)",
+        ),
+        _ if !connected => (
+            Proof::NoAnswer,
+            "this member has no connection to the lighthouse (network, DNS, certificate, or a proxy in front of it)",
+        ),
+        NetError::Timeout("lighthouse connect") | NetError::Connect(_) => (
+            Proof::NoAnswer,
+            "this member is connected to the lighthouse, but nothing with the pinned key answered through it: \
+             the pinned key is not the running lighthouse's (compare with the `lighthouse ready identity=` line in its log), \
+             or its identity service is not running",
+        ),
+        _ => (
+            Proof::NoAnswer,
+            "its identity service was reached but sent no usable proof (it may run a different compadrix version)",
+        ),
+    }
 }
 
 /// The newest verified manifest of one publisher.
@@ -141,6 +173,8 @@ struct State {
     /// Highest manifest version ever accepted per publisher (persisted).
     seen: HashMap<String, u64>,
     proofs: Vec<(Proof, Option<Instant>)>,
+    /// Why each lighthouse's identity is not verified, if it is not.
+    proof_notes: Vec<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -175,7 +209,7 @@ impl Peers {
             .and_then(|d| std::fs::read(d.join("seen-versions.json")).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let proofs = lighthouses
+        let proofs: Vec<(Proof, Option<Instant>)> = lighthouses
             .iter()
             .map(|l| {
                 (
@@ -201,6 +235,7 @@ impl Peers {
             settings,
             state: Mutex::new(State {
                 seen,
+                proof_notes: vec![None; proofs.len()],
                 proofs,
                 ..State::default()
             }),
@@ -308,27 +343,27 @@ impl Peers {
                     info!(lighthouse = %lighthouse.name, "lighthouse proved its identity");
                     Proof::Verified
                 }
-                Err(e @ (NetError::Untrusted | NetError::Handshake(_))) => {
-                    if proof != Proof::Rejected {
-                        error!(lighthouse = %lighthouse.name, error = %e,
-                            "lighthouse failed its identity check and will not be used");
-                    }
-                    Proof::Rejected
-                }
                 Err(e) => {
-                    // Say so once, not on every retry.
-                    if proof != Proof::NoAnswer {
-                        if self.node.relay_connected(&lighthouse.url) {
-                            warn!(lighthouse = %lighthouse.name, error = %e,
-                                "lighthouse is connected but has not proven its identity; not dialing through it yet");
+                    let connected = self.node.relay_connected(&lighthouse.url);
+                    let (outcome, reason) = explain_failed_proof(connected, &e);
+                    // Say so when it first fails and whenever the reason
+                    // changes, not on every retry.
+                    if state.proof_notes[i].as_deref() != Some(reason) {
+                        if outcome == Proof::Rejected {
+                            error!(lighthouse = %lighthouse.name, url = %lighthouse.url, error = %e,
+                                "lighthouse identity NOT verified, it will not be used: {reason}");
                         } else {
-                            warn!(lighthouse = %lighthouse.name, error = %e,
-                                "lighthouse is unreachable; members outside the local network cannot be reached");
+                            warn!(lighthouse = %lighthouse.name, url = %lighthouse.url, error = %e,
+                                "lighthouse identity not verified yet, not dialing through it: {reason}");
                         }
                     }
-                    Proof::NoAnswer
+                    state.proof_notes[i] = Some(reason.to_owned());
+                    outcome
                 }
             };
+            if outcome == Proof::Verified {
+                state.proof_notes[i] = None;
+            }
             self.node
                 .set_relay_trusted(&lighthouse.url, outcome == Proof::Verified);
             let retry = match outcome {
@@ -606,8 +641,9 @@ impl Peers {
             lighthouses: self
                 .lighthouses
                 .iter()
-                .zip(&state.proofs)
-                .map(|(l, (proof, _))| LighthouseStatus {
+                .zip(state.proofs.iter().zip(&state.proof_notes))
+                .map(|(l, ((proof, _), note))| LighthouseStatus {
+                    reason: note.clone(),
                     name: l.name.clone(),
                     url: l.url.clone(),
                     connected: self.node.relay_connected(&l.url),

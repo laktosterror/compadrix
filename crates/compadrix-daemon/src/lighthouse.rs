@@ -25,7 +25,7 @@ use iroh_relay::server::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::{net::TcpListener, task::JoinSet};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     IDENTITY_FILE,
@@ -204,6 +204,22 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
     .context("starting lighthouse identity endpoint")?;
     let proving = node.clone();
     tasks.spawn(async move { proving.serve_lighthouse_identity().await });
+    // Members that pin this lighthouse can only verify it once this endpoint
+    // has registered with the relay; say clearly whether that happened.
+    let registering = node.clone();
+    tasks.spawn(async move {
+        if registering
+            .wait_online(std::time::Duration::from_secs(20))
+            .await
+        {
+            info!("identity service ready: members that pin this lighthouse can verify it");
+        } else {
+            warn!(
+                "identity service could not register with the relay: \
+                 members that pin this lighthouse will not be able to verify it"
+            );
+        }
+    });
 
     info!(
         identity = %secret.identity(),

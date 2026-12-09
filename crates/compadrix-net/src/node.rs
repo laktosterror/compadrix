@@ -282,8 +282,11 @@ impl Node {
             let secret = self.secret.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                if let Err(e) = handshake::lighthouse_prove(&conn, &secret).await {
-                    debug!(error = %e, "could not deliver the identity proof");
+                match handshake::lighthouse_prove(&conn, &secret).await {
+                    Ok(()) => debug!("proved this lighthouse's identity to a member"),
+                    Err(e) => {
+                        warn!(error = %e, "a member asked for the identity proof but it could not be delivered")
+                    }
                 }
                 conn.close(0u32.into(), b"done");
             });
