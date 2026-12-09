@@ -4,8 +4,10 @@ A peer-to-peer Nix binary cache for **your own packages**. Machines you trust
 share builds directly with each other — on the LAN, or through NAT with the
 help of an optional lighthouse you host yourself.
 
-- **Scoped.** Only packages you name are published, plus the parts of their
-  closure that cache.nixos.org does not have (e.g. crane `cargoArtifacts`).
+- **Scoped.** Only paths that carry a package name you list are published:
+  the build and same-named parts of its closure such as crane's
+  `myapp-deps`. Nothing cache.nixos.org already has, and no other dependencies
+  unless you ask for them.
 - **Post-quantum.** Ed25519 **and** ML-DSA-87 signatures (both must verify),
   X25519 + ML-KEM-1024 key exchange (standard X25519MLKEM768 as a
   fallback).
@@ -113,6 +115,7 @@ fetches it from a peer instead of compiling.
 |---|---|---|
 | `publish` | `[ ]` | Package names a publisher shares. |
 | `members.<name>.accept` | `[ ]` | Packages accepted when that node built them. `*` is a wildcard. |
+| `publishDependencies` | `false` | Also share differently named, non-upstream paths a build depends on. |
 | `keepGenerations` | `null` | Keep only the newest N builds per package. |
 | `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
 | `replicate` | `on-ac` | Fetch a copy of builds other members announce: `off`, `on-ac` or `always`. |

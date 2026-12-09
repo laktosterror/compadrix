@@ -124,9 +124,12 @@ services.compadrix.publish = [ "myapp" "mytool" ];
 
 - A Nix `post-build-hook` tells the daemon about every finished build through
   a Unix socket and returns immediately.
-- If the output's name matches `publish`, the daemon takes its closure, drops
-  every path that is available upstream, registers a GC root, and adds the
-  rest to its manifest.
+- If the output's name matches `publish`, the daemon registers a GC root and
+  adds to its manifest the build and every path in its closure that carries
+  one of the published names (for example `myapp-deps`) and is not available
+  upstream. Other dependencies, such as fetched sources or a toolchain from
+  another cache, are left out unless `publishDependencies` is set. The list
+  is recomputed when the daemon starts, so a changed setting takes effect.
 - "Upstream" means signed by a key named in `upstreamKeys` (default
   `cache.nixos.org-1`) or present in one of `upstreamCaches`.
 - The manifest lists `{store path, narHash, narSize, references, deriver}`

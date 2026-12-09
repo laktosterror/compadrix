@@ -99,6 +99,9 @@ pub struct PublisherSettings {
     pub upstream_caches: Vec<String>,
     /// Keep only the newest N roots per package; `None` keeps everything.
     pub keep_generations: Option<usize>,
+    /// Also share the paths a published build depends on that have other
+    /// names and are not available upstream.
+    pub publish_dependencies: bool,
     pub state_dir: PathBuf,
 }
 
@@ -268,7 +271,17 @@ impl<S: Store> Publisher<S> {
                 Err(e) => return Err(e.into()),
             };
             for info in closure {
-                if entries.contains_key(&info.path.hash()) || self.is_upstream(&info).await {
+                // Of a build's closure, share the build itself and the
+                // paths that carry one of the published names. Everything
+                // else it depends on (sources, toolchains, libraries) is
+                // only shared when asked for: those have other names, and
+                // members only accept the names they list anyway.
+                let named =
+                    info.path == path || name_matches(info.path.name(), &self.settings.patterns);
+                if !(named || self.settings.publish_dependencies)
+                    || entries.contains_key(&info.path.hash())
+                    || self.is_upstream(&info).await
+                {
                     continue;
                 }
                 entries.insert(
@@ -368,6 +381,21 @@ impl<S: Store> Publisher<S> {
         }
         self.changed.notify_one();
         Ok((added, removed))
+    }
+
+    /// Recompute what is shared from the published builds, for example
+    /// after the settings changed or a build was garbage-collected.
+    pub async fn reconcile(&self) -> Result<()> {
+        let _write = self.write_lock.lock().await;
+        let roots = self.current().roots.clone();
+        let (added, removed) = self.commit(roots).await?;
+        if added > 0 || removed > 0 {
+            info!(
+                added,
+                removed, "updated what is shared to match the settings"
+            );
+        }
+        Ok(())
     }
 
     /// Publish `path` and the non-upstream part of its closure.
@@ -659,6 +687,7 @@ mod tests {
                 upstream_keys: vec!["cache.nixos.org-1".into()],
                 upstream_caches: vec!["https://cache.example".into()],
                 keep_generations: keep,
+                publish_dependencies: false,
                 state_dir: dir.clone(),
             },
         )
@@ -713,6 +742,46 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.manifest().version, version);
         assert_eq!(reloaded.roots().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependencies_with_other_names_are_not_shared_by_default() {
+        const SRC: &str = "/nix/store/2a2qfxhrgn0rfy5g7rda17702pj4r3hv-crate-serde-1.0.tar.gz";
+        const APP: &str = "/nix/store/08yrfxhrgn0rfy5g7rda17702pj4r3hv-myapp-1.0.0";
+        let (store, p, dir) = setup("deps", None);
+        store.insert(info(SRC, &[]), b"src".to_vec());
+        // The build depends on its own artifacts (same name) and on a
+        // fetched source (another name); neither is upstream.
+        store.insert(info(APP, &[DEP, SRC]), b"app".to_vec());
+
+        p.publish(&APP.parse().unwrap(), false).await.unwrap();
+        assert_eq!(names(&p), ["myapp-1.0.0", "myapp-deps-1"]);
+
+        // A path published by hand is shared whatever its name.
+        p.publish(&SRC.parse().unwrap(), true).await.unwrap();
+        assert!(names(&p).contains(&"crate-serde-1.0.tar.gz".to_owned()));
+        p.unpublish(SRC).await.unwrap();
+
+        // With dependencies switched on, the whole non-upstream closure is.
+        let mut settings = p.settings.clone();
+        settings.publish_dependencies = true;
+        let all = Publisher::load(
+            store,
+            Arc::new(SecretIdentity::from_master([1; 32])),
+            settings,
+        )
+        .unwrap();
+        assert_eq!(
+            names(&all),
+            ["myapp-1.0.0", "myapp-deps-1"],
+            "unchanged until recomputed"
+        );
+        all.reconcile().await.unwrap();
+        assert_eq!(
+            names(&all),
+            ["crate-serde-1.0.tar.gz", "myapp-1.0.0", "myapp-deps-1"]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

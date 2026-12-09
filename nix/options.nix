@@ -98,8 +98,21 @@ in
     description = ''
       Package names this node publishes. A build output is
       published when its name is `<name>` or starts with `<name>-`,
-      together with every path in its closure that is not available
-      upstream. A name containing `*` is a wildcard over the whole name.
+      together with the paths in its closure that carry one of these names
+      (for example `<name>-deps`) and are not available upstream. A name
+      containing `*` is a wildcard over the whole name.
+    '';
+  };
+
+  publishDependencies = mkOption {
+    type = types.bool;
+    default = false;
+    description = ''
+      Also share the paths a published build depends on that have other
+      names and are not available upstream, such as fetched sources or a
+      toolchain from another cache. Off by default: only paths that carry
+      one of the {option}`publish` names are shared. Members only accept
+      the names they list, so they would need those names in `accept` too.
     '';
   };
 
@@ -200,6 +213,7 @@ in
     }:
     {
       inherit (cfg) publish mdns;
+      publish_dependencies = cfg.publishDependencies;
       mode = "member";
       state_dir = stateDir;
       listen = "127.0.0.1:${toString cfg.port}";

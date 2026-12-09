@@ -263,6 +263,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
                 upstream_keys: config.upstream_keys.clone(),
                 upstream_caches: config.upstream_caches.clone(),
                 keep_generations: config.keep_generations,
+                publish_dependencies: config.publish_dependencies,
                 state_dir: config.state_dir.clone(),
             },
         )?);
@@ -278,6 +279,18 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
                 listener
             }
         };
+        // Bring what is shared in line with the current settings: a change to
+        // `publish`, or a build that has since been garbage-collected.
+        let (reconciling, busy) = (publisher.clone(), activity.clone());
+        tasks.spawn(async move {
+            let _guard = busy.guard();
+            if let Err(e) = reconciling.reconcile().await {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "could not recompute what is shared"
+                );
+            }
+        });
         tasks.spawn(publisher::serve_hook_socket(
             hook_listener,
             publisher.clone(),

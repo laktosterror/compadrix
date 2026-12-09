@@ -43,6 +43,10 @@ pub struct Config {
     /// nevertheless available upstream.
     #[serde(default = "default_upstream_caches")]
     pub upstream_caches: Vec<String>,
+    /// Also share the paths a published build depends on that have other
+    /// names and are not available upstream.
+    #[serde(default)]
+    pub publish_dependencies: bool,
     /// Keep only the newest N published generations per package.
     #[serde(default)]
     pub keep_generations: Option<usize>,
