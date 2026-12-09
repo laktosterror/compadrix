@@ -208,7 +208,13 @@ fn status(addr: SocketAddr, json: bool) -> Result<()> {
 /// connection that is not a relay stream within 30 s, such as each idle
 /// keep-alive connection a reverse proxy pools after a plain request
 /// (`/ping`, scanners). Those are client-side events, not lighthouse faults.
-const DEFAULT_LOG_FILTER: &str = "info,iroh_relay::server::http_server=off";
+///
+/// The relay's per-client actors log only errors: each member that goes
+/// away without a clean close (a laptop sleeping, a member exiting when idle
+/// on battery, a network change) otherwise leaves a warning that reads like
+/// a fault, "actor errored Stream terminated".
+const DEFAULT_LOG_FILTER: &str =
+    "info,iroh_relay::server::http_server=off,iroh_relay::server::client=error";
 
 /// Log to stderr. `COMPADRIX_LOG` takes a filter such as `debug` or
 /// `compadrix_daemon=debug,iroh=info`.

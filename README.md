@@ -152,10 +152,11 @@ crates.
 publishes, what it fetches and from whom, and when a node or lighthouse
 becomes unreachable (reported once, not on every retry). During end-to-end
 testing the default is `info` for everything, networking libraries included
-(except the relay HTTP server, which only reports client-side connection
-failures). Set `COMPADRIX_LOG` to change it, for example
-`COMPADRIX_LOG=debug`, or `COMPADRIX_LOG=error,compadrix_daemon=info` for
-the quiet setting.
+(except two parts of the relay that only report client-side events: its
+HTTP server is off, and its per-client handlers log only errors, so a member
+that disconnects is not reported as a warning). Set `COMPADRIX_LOG` to
+change it, for example `COMPADRIX_LOG=debug`, or
+`COMPADRIX_LOG=error,compadrix_daemon=info` for the quiet setting.
 
 ## Development
 
