@@ -192,7 +192,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | A member shows `"connected": false` | It is off or asleep, the firewall blocks UDP 37516, or (across networks) the lighthouse is unreachable. |
 | Lighthouse state `rejected` | The pinned `key` is not the lighthouse's identity. Re-read it with `compadrix identity` on the lighthouse. |
 | Lighthouse state `unreachable` | DNS, certificate or firewall problem on the lighthouse; TCP 443 and UDP 7842 must reach it. |
-| Lighthouse is behind a reverse proxy and unreachable | Members only speak the X25519 + ML-KEM-1024 key exchange. The proxy must pass TCP through untouched; it cannot terminate TLS. |
+| Lighthouse is behind a reverse proxy and unreachable | Members offer only hybrid post-quantum key exchange: X25519 + ML-KEM-1024, then the standard X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
 | Nix builds instead of fetching | The two machines want different store paths (compare `outPath`), the name is missing from `publish` or `accept`, or the publisher has not built it yet. |
 | It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
 | `compadrix published` does not list a build | The path was substituted, not built, on that machine; or its name does not match `publish`. `compadrix publish <path>` shares it explicitly. |

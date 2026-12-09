@@ -271,8 +271,8 @@ async fn tls_lighthouse_with_hybrid_key_exchange() {
         ..plain_config()
     };
     let lh = lighthouse::spawn(&config, &dir.0).await.unwrap();
-    // HTTPS through the metering proxy. Nodes only offer X25519+ML-KEM-1024,
-    // so reaching the relay at all proves the lighthouse negotiated it.
+    // HTTPS through the metering proxy. Nodes offer only hybrid post-quantum
+    // groups (see kx_fallback.rs for which one is negotiated).
     let url = format!("https://{}", lh.https_addr().unwrap());
     let (pub_secret, cli_secret) = secrets();
 

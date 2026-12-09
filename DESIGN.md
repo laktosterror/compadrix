@@ -28,7 +28,7 @@ lighthouse for discovery, NAT traversal, and relay fallback.
 | Purpose | Algorithm |
 |---|---|
 | Signatures | **ML-DSA-87** AND Ed25519 (both must verify) |
-| Key establishment | **ML-KEM-1024** + X25519 hybrid |
+| Key establishment | **ML-KEM-1024** + X25519 hybrid (ML-KEM-768 + X25519 fallback, see below) |
 | Hashing / fingerprints | SHA3-256 |
 
 - Ed25519 is required by iroh (node IDs, relay auth) and by Nix (narinfo
@@ -183,10 +183,15 @@ design above.
 
 - `cpx1…` identities derived from one 32-byte seed (HKDF → Ed25519 and
   ML-DSA-87 seeds); hybrid signatures where both halves must verify.
-- X25519 + ML-KEM-1024 as the **only** TLS 1.3 key exchange group offered by
-  nodes (custom rustls group, private-use codepoint `0xFE42`), used for peer
-  QUIC connections and for HTTPS to the lighthouse. A connection uses it or
-  fails.
+- Only hybrid post-quantum TLS 1.3 key exchange groups: X25519 + ML-KEM-1024
+  first (custom rustls group, private-use codepoint `0xFE42`), then the
+  standard X25519MLKEM768 (`0x11EC`), for peer QUIC connections and for HTTPS
+  to the lighthouse. Two compadrix ends always negotiate ML-KEM-1024;
+  X25519MLKEM768 is used only with a TLS peer that supports the standard
+  group and not the private one. Traffic relayed between nodes stays
+  end-to-end encrypted with ML-KEM-1024 either way. TLS 1.3 authenticates
+  the offered groups, so forcing the fallback means breaking
+  X25519MLKEM768. There is no classical-only group.
 - Hybrid handshake bound to the TLS session through the keying material
   exporter; untrusted peers and mismatched ML-DSA fingerprints are rejected.
 - Signed manifests; consumer-side re-signing with a local-only Nix key that

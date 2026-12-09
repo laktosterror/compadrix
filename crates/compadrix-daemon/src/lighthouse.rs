@@ -40,8 +40,8 @@ fn tls_server_config(tls: &LighthouseTls) -> Result<rustls::ServerConfig> {
         .with_context(|| format!("parsing {}", tls.cert.display()))?;
     let key = PrivateKeyDer::from_pem_file(&tls.key)
         .with_context(|| format!("reading {}", tls.key.display()))?;
-    // Nodes only offer the X25519 + ML-KEM-1024 group, so the lighthouse
-    // must speak it too.
+    // Same hybrid groups as nodes: ML-KEM-1024 with compadrix peers,
+    // X25519MLKEM768 with clients that only support the standard group.
     rustls::ServerConfig::builder_with_provider(compadrix_net::crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS 1.3 unavailable")?

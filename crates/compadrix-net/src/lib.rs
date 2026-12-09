@@ -49,15 +49,20 @@ pub enum NetError {
     Io(#[from] std::io::Error),
 }
 
-/// The TLS provider used for every connection: ring primitives with the
-/// X25519 + ML-KEM-1024 hybrid as the *only* key exchange group, so a
-/// connection either uses it or fails.
+/// The TLS provider used for every connection: ring primitives with only
+/// hybrid post-quantum key exchange. X25519 + ML-KEM-1024 is preferred, so two
+/// compadrix ends always use it; the standard X25519MLKEM768 follows as a
+/// fallback for peers without the private group. There is no classical-only
+/// group, so a connection is post-quantum or fails.
 #[must_use]
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     // ring has no built-in post-quantum groups; we supply our own below.
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![compadrix_crypto::kx::X25519_MLKEM1024];
+    provider.kx_groups = vec![
+        compadrix_crypto::kx::X25519_MLKEM1024,
+        compadrix_crypto::kx::X25519_MLKEM768,
+    ];
     Arc::new(provider)
 }
 

@@ -7,7 +7,8 @@ help of an optional lighthouse you host yourself.
 - **Scoped.** Only packages you name are published, plus the parts of their
   closure that cache.nixos.org does not have (e.g. crane `cargoArtifacts`).
 - **Post-quantum.** Ed25519 **and** ML-DSA-87 signatures (both must verify),
-  X25519 + ML-KEM-1024 key exchange.
+  X25519 + ML-KEM-1024 key exchange (standard X25519MLKEM768 as a
+  fallback).
 - **Declarative.** Trusting a node is one line of Nix config.
 - **Peer to peer.** Every node re-shares what it has fetched, so a build stays
   available when the machine that made it is off. Only publishers' signatures
