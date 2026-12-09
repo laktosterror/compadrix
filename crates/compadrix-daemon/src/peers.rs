@@ -23,6 +23,11 @@ use crate::{activity::Guarded, publisher::name_matches};
 const INDEX_TTL: Duration = Duration::from_secs(30);
 /// How long to leave an unreachable node alone.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long to wait before asking again a lighthouse that did not answer.
+const LIGHTHOUSE_NO_ANSWER_RETRY: Duration = Duration::from_secs(15);
+/// How long this node waits for its own connection to a lighthouse before
+/// it tries to use one.
+const RELAY_STARTUP_WAIT: Duration = Duration::from_secs(4);
 /// How long to wait before re-checking a lighthouse that failed its proof.
 const LIGHTHOUSE_RETRY: Duration = Duration::from_secs(300);
 /// Budget for contacting one node during a refresh.
@@ -84,9 +89,14 @@ pub struct PublisherStatus {
 pub struct LighthouseStatus {
     pub name: String,
     pub url: String,
-    /// `verified`, `unverified` (no key pinned), `pending`, `unreachable`
-    /// or `rejected`.
-    pub state: &'static str,
+    /// Whether this node holds a connection to the lighthouse.
+    pub connected: bool,
+    /// Whether the lighthouse proved the pinned key: `verified`,
+    /// `not pinned`, `not checked yet`, `no answer` (its identity service
+    /// did not respond, which is also what a wrong pinned key looks like;
+    /// it will be asked again) or `mismatch` (it holds a different key and
+    /// is not used).
+    pub identity: &'static str,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -102,8 +112,9 @@ enum Proof {
     Unpinned,
     Pending,
     Verified,
-    Unreachable,
-    /// Reachable, but it is not the lighthouse we pinned.
+    /// Its identity service did not answer (yet).
+    NoAnswer,
+    /// It answered, but it is not the lighthouse we pinned.
     Rejected,
 }
 
@@ -285,13 +296,14 @@ impl Peers {
             let (proof, retry_at) = state.proofs[i];
             let due = match proof {
                 Proof::Pending => true,
-                Proof::Unreachable | Proof::Rejected => {
-                    retry_at.is_none_or(|t| t <= Instant::now())
-                }
+                Proof::NoAnswer | Proof::Rejected => retry_at.is_none_or(|t| t <= Instant::now()),
                 Proof::Verified | Proof::Unpinned => false,
             };
             if !due {
                 continue;
+            }
+            if !self.node.relay_connected(&lighthouse.url) {
+                self.node.wait_online(RELAY_STARTUP_WAIT).await;
             }
             let outcome = match self.node.verify_lighthouse(&lighthouse.url, key).await {
                 Ok(()) => {
@@ -307,17 +319,22 @@ impl Peers {
                 }
                 Err(e) => {
                     // Say so once, not on every retry.
-                    if proof != Proof::Unreachable {
-                        warn!(lighthouse = %lighthouse.name, error = %e,
-                            "lighthouse is unreachable; nodes outside the local network cannot be reached");
+                    if proof != Proof::NoAnswer {
+                        if self.node.relay_connected(&lighthouse.url) {
+                            warn!(lighthouse = %lighthouse.name, error = %e,
+                                "lighthouse is connected but has not proven its identity; not dialing through it yet");
+                        } else {
+                            warn!(lighthouse = %lighthouse.name, error = %e,
+                                "lighthouse is unreachable; nodes outside the local network cannot be reached");
+                        }
                     }
-                    Proof::Unreachable
+                    Proof::NoAnswer
                 }
             };
             self.node
                 .set_relay_trusted(&lighthouse.url, outcome == Proof::Verified);
             let retry = match outcome {
-                Proof::Unreachable => Some(Instant::now() + RETRY_AFTER),
+                Proof::NoAnswer => Some(Instant::now() + LIGHTHOUSE_NO_ANSWER_RETRY),
                 Proof::Rejected => Some(Instant::now() + LIGHTHOUSE_RETRY),
                 _ => None,
             };
@@ -404,6 +421,11 @@ impl Peers {
         let mut state = self.state.lock().await;
         if state.refreshed.is_some_and(|t| t.elapsed() < INDEX_TTL) {
             return;
+        }
+        // Right after start the connection to a lighthouse is still being
+        // set up; dialing through it before then cannot work.
+        if state.refreshed.is_none() && !self.lighthouses.is_empty() {
+            self.node.wait_online(RELAY_STARTUP_WAIT).await;
         }
         self.check_lighthouses(&mut state).await;
         let now = Instant::now();
@@ -594,12 +616,13 @@ impl Peers {
                 .map(|(l, (proof, _))| LighthouseStatus {
                     name: l.name.clone(),
                     url: l.url.clone(),
-                    state: match proof {
-                        Proof::Unpinned => "unverified",
-                        Proof::Pending => "pending",
+                    connected: self.node.relay_connected(&l.url),
+                    identity: match proof {
+                        Proof::Unpinned => "not pinned",
+                        Proof::Pending => "not checked yet",
                         Proof::Verified => "verified",
-                        Proof::Unreachable => "unreachable",
-                        Proof::Rejected => "rejected",
+                        Proof::NoAnswer => "no answer",
+                        Proof::Rejected => "mismatch",
                     },
                 })
                 .collect(),

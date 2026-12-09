@@ -167,6 +167,22 @@ impl Node {
         self.relays.read().map(|r| r.clone()).unwrap_or_default()
     }
 
+    /// Wait (briefly) until this endpoint has connected to a lighthouse
+    /// relay. Right after start that takes a few seconds; dialing through
+    /// the relay before then fails. Returns whether it is connected.
+    pub async fn wait_online(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.endpoint.online())
+            .await
+            .is_ok()
+    }
+
+    /// Whether this endpoint currently holds a connection to the lighthouse
+    /// relay at `url`.
+    #[must_use]
+    pub fn relay_connected(&self, url: &str) -> bool {
+        parse_relay(url).is_ok_and(|url| self.endpoint.addr().relay_urls().any(|u| *u == url))
+    }
+
     /// Start or stop dialing peers through the lighthouse at `url`.
     pub fn set_relay_trusted(&self, url: &str, trusted: bool) {
         let (Ok(url), Ok(mut relays)) = (parse_relay(url), self.relays.write()) else {

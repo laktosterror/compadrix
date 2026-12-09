@@ -42,7 +42,7 @@ enum Command {
         #[arg(long, env = "COMPADRIX_STATE_DIR", default_value = DEFAULT_STATE_DIR)]
         state_dir: PathBuf,
     },
-    /// Run the daemon (client, publisher or lighthouse, per the config).
+    /// Run the daemon (member or lighthouse, per the config).
     Daemon {
         /// JSON configuration file.
         #[arg(long)]
@@ -50,46 +50,35 @@ enum Command {
     },
     /// Nix `post-build-hook` entry point. Reads `OUT_PATHS`, never fails.
     Hook {
-        #[arg(
-            long,
-            env = "COMPADRIX_HOOK_SOCKET",
-            default_value = "/var/lib/compadrix/hook.sock"
-        )]
-        socket: PathBuf,
+        /// The daemon's control socket. Found automatically when omitted.
+        #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
+        socket: Option<PathBuf>,
     },
-    /// Publish store paths (and their non-upstream closure) explicitly.
+    /// Publish store paths (and the part of their closure that upstream
+    /// caches lack), whatever their name.
     Publish {
-        #[arg(
-            long,
-            env = "COMPADRIX_HOOK_SOCKET",
-            default_value = "/var/lib/compadrix/hook.sock"
-        )]
-        socket: PathBuf,
+        /// The daemon's control socket. Found automatically when omitted.
+        #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
+        socket: Option<PathBuf>,
         #[arg(required = true)]
         paths: Vec<String>,
     },
     /// Stop publishing store paths, or every build of a package name.
     Unpublish {
-        #[arg(
-            long,
-            env = "COMPADRIX_HOOK_SOCKET",
-            default_value = "/var/lib/compadrix/hook.sock"
-        )]
-        socket: PathBuf,
+        /// The daemon's control socket. Found automatically when omitted.
+        #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
+        socket: Option<PathBuf>,
         /// Store paths or package names.
         #[arg(required = true)]
         targets: Vec<String>,
     },
-    /// List what this publisher shares.
+    /// List the builds this member publishes.
     Published {
-        #[arg(
-            long,
-            env = "COMPADRIX_HOOK_SOCKET",
-            default_value = "/var/lib/compadrix/hook.sock"
-        )]
-        socket: PathBuf,
+        /// The daemon's control socket. Found automatically when omitted.
+        #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
+        socket: Option<PathBuf>,
     },
-    /// Show the local daemon's view of its publishers.
+    /// Show the other members, what they offer, and the lighthouses.
     Status {
         #[arg(long, default_value = "127.0.0.1:37515")]
         addr: SocketAddr,
@@ -117,8 +106,24 @@ fn send_hook(
     Ok(Some(line))
 }
 
-/// Send a request to the publisher and wait for its answer.
-fn hook_reply(socket: &Path, op: &str, targets: &[String]) -> Result<HookReply> {
+/// Where the daemon listens for publish requests: the given path, or the
+/// first of the usual locations that exists (the NixOS module's socket,
+/// then the state directory).
+fn control_socket(given: Option<PathBuf>) -> PathBuf {
+    const CANDIDATES: [&str; 2] = ["/run/compadrix-hook.sock", "/var/lib/compadrix/hook.sock"];
+    given.unwrap_or_else(|| {
+        CANDIDATES
+            .iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| Path::new(CANDIDATES[0]))
+            .to_owned()
+    })
+}
+
+/// Send a request to the daemon and wait for its answer.
+fn hook_reply(socket: Option<PathBuf>, op: &str, targets: &[String]) -> Result<HookReply> {
+    let socket = &control_socket(socket);
     let line = send_hook(socket, op, targets, true, true)?.unwrap_or_default();
     let reply: HookReply = serde_json::from_str(&line).context("no reply from daemon")?;
     if !reply.errors.is_empty() {
@@ -220,24 +225,24 @@ fn run(cli: Cli) -> Result<()> {
                 .map(str::to_owned)
                 .collect();
             if !paths.is_empty()
-                && let Err(e) = send_hook(&socket, "publish", &paths, false, false)
+                && let Err(e) = send_hook(&control_socket(socket), "publish", &paths, false, false)
             {
                 eprintln!("compadrix hook: {e:#} (ignored)");
             }
             Ok(())
         }
         Command::Publish { socket, paths } => {
-            let reply = hook_reply(&socket, "publish", &paths)?;
+            let reply = hook_reply(socket, "publish", &paths)?;
             println!("published {} new path(s)", reply.published);
             Ok(())
         }
         Command::Unpublish { socket, targets } => {
-            let reply = hook_reply(&socket, "unpublish", &targets)?;
+            let reply = hook_reply(socket, "unpublish", &targets)?;
             println!("removed {} published build(s)", reply.unpublished);
             Ok(())
         }
         Command::Published { socket } => {
-            let reply = hook_reply(&socket, "list", &[])?;
+            let reply = hook_reply(socket, "list", &[])?;
             for root in &reply.roots {
                 println!("{}", root.path);
             }

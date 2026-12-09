@@ -352,13 +352,13 @@ async fn connected(peers: &Peers) -> (bool, String) {
         let status = peers.status().await;
         let (publishers, lighthouses) = (status.nodes, status.lighthouses);
         if publishers[0].connected {
-            return (true, lighthouses[0].state.to_owned());
+            return (true, lighthouses[0].identity.to_owned());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let status = peers.status().await;
     let (publishers, lighthouses) = (status.nodes, status.lighthouses);
-    (publishers[0].connected, lighthouses[0].state.to_owned())
+    (publishers[0].connected, lighthouses[0].identity.to_owned())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -405,9 +405,9 @@ async fn pinned_lighthouse_policy() {
     let (publishers, lighthouses) = (status.nodes, status.lighthouses);
     assert!(!publishers[0].connected);
     assert!(
-        matches!(lighthouses[0].state, "rejected" | "unreachable"),
+        matches!(lighthouses[0].identity, "mismatch" | "no answer"),
         "{}",
-        lighthouses[0].state
+        lighthouses[0].identity
     );
     peers.close().await;
 

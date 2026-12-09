@@ -1,8 +1,11 @@
-# Compadrix — Design v1
+# Compadrix — Design
 
-A peer-to-peer Nix binary cache for a homelab. Shares only your own packages,
-connects peers directly (LAN or hole-punched), with an optional cloud
-lighthouse for discovery, NAT traversal, and relay fallback.
+A peer-to-peer Nix binary cache for your own packages. Machines that trust
+each other share builds directly, on the local network or through NAT, with
+an optional self-hosted lighthouse for machines on different networks.
+
+This document describes the system as it is built. Things that are not built
+or not tested are listed at the end.
 
 **Stack:** Rust · [iroh](https://iroh.computer) · Nix flake · NixOS module.
 
@@ -10,111 +13,180 @@ lighthouse for discovery, NAT traversal, and relay fallback.
 
 - Share builds of selected packages (e.g. `myapp`, `mytool`, `mylib`) between
   your own machines.
+- Peer to peer: every member shares what it holds.
 - Post-quantum security for confidentiality and authentication.
-- Fully declarative trust: adding a node = adding one line to Nix config.
-- Truly peer to peer: every node shares what it holds.
-- Near-zero cost on a laptop when idle on battery.
-- Homelab scale (2–20 nodes).
+- Fully declarative trust: adding a machine is one line of Nix config.
+- Near-zero cost on a laptop that is idle on battery.
+- Homelab scale (2–20 machines).
 
-## Non-goals (v1)
+## Non-goals
 
-- Serving arbitrary store paths or acting as a general cache.
-- Large swarms / DHT.
-- Multi-source chunked downloads.
-- Content-addressed derivation shortcuts.
+- A general cache for arbitrary store paths.
+- Large swarms or a DHT.
+- Downloading one path from several machines at once.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| member | A machine running compadrix in the default mode. |
+| lighthouse | A machine running compadrix in lighthouse mode: a relay with a public address. |
+| node | An entry in `services.compadrix.nodes`: another member this one trusts. |
+| publisher | The member that built a path and signed the manifest listing it. |
+| manifest | A publisher's signed list of the paths it shares. |
+
+## Modes
+
+| Mode | Behaviour |
+|---|---|
+| `member` (default) | Fetches builds from other members, re-shares every published path it holds, and publishes its own builds of the packages in `publish`. |
+| `lighthouse` | Runs the relay. Has no member configuration and never sees plaintext. |
 
 ## Cryptography
 
 | Purpose | Algorithm |
 |---|---|
-| Signatures | **ML-DSA-87** AND Ed25519 (both must verify) |
-| Key establishment | **ML-KEM-1024** + X25519 hybrid (ML-KEM-768 + X25519 fallback, see below) |
-| Hashing / fingerprints | SHA3-256 |
+| Signatures | Ed25519 **and** ML-DSA-87; both must verify |
+| Key exchange | X25519 + ML-KEM-1024, then X25519MLKEM768 as a fallback |
+| Fingerprints | SHA3-256 |
 
-- Ed25519 is required by iroh (node IDs, relay auth) and by Nix (narinfo
-  signatures); it is always paired with ML-DSA-87, never relied on alone.
-- ML-KEM-1024 is established ephemerally per connection. Preferred: custom
-  rustls key-exchange group inside iroh's QUIC. Fallback: an inner
-  ML-KEM-1024 + X25519 channel on top of the iroh connection.
-- No long-term KEM keys.
+- Ed25519 is required by iroh (endpoint ids, relay authentication) and by Nix
+  (narinfo signatures). Wherever compadrix decides trust it is paired with
+  ML-DSA-87 and never relied on alone.
+- The TLS 1.3 provider offers two hybrid groups and nothing classical: the
+  private-use X25519 + ML-KEM-1024 group (codepoint `0xFE42`) first, then the
+  standard X25519MLKEM768 (`0x11EC`). Two compadrix ends always negotiate
+  ML-KEM-1024. The fallback is used only with a TLS peer that supports the
+  standard group and not the private one, such as a reverse proxy that
+  terminates TLS in front of a lighthouse. Traffic relayed between members
+  stays end-to-end encrypted with ML-KEM-1024 either way, and TLS 1.3
+  authenticates the offered groups, so forcing the fallback means breaking
+  X25519MLKEM768.
+- The ML-DSA and ML-KEM implementations (RustCrypto `ml-dsa`, `ml-kem`) have
+  not been independently audited, which is one reason every use is hybrid.
 
-### Node identity
+### Identity
+
+Each machine has one 32-byte seed in its state directory. The Ed25519 and
+ML-DSA-87 keys are derived from it with HKDF. The public identity is
 
 ```
 cpx1 + base32( ed25519_pk[32] || sha3-256(mldsa87_pk)[32] )
 ```
 
-A single ~107-char string. The Ed25519 part is the iroh node ID (used to dial).
-During the handshake the peer sends its full ML-DSA-87 public key; it is
-accepted only if its hash matches the fingerprint.
+a single 107-character string that is safe to publish. The Ed25519 half is
+also the iroh endpoint id used to dial the machine.
 
 ### Handshake
 
-After the iroh connection is established, each side signs the session's TLS
-exporter value (and the inner ML-KEM transcript, if used) with both its
-Ed25519 and ML-DSA-87 keys. Peers not in the trusted set are dropped.
+iroh authenticates the Ed25519 key in TLS. On the first stream of every
+connection each side then sends its full ML-DSA-87 public key and a hybrid
+signature over keying material exported from that TLS session. A peer is
+accepted only if the key matches a configured identity and both signatures
+verify, so the proof cannot be replayed on another connection.
 
-## Trust model — fully declarative
+## Trust
 
 ```nix
-# shared, imported by every node host
+# one file, imported by every member
 services.compadrix = {
   nodes = {
     desktop = { key = "cpx1…"; accept = [ "myapp" "mytool" ]; };
     homelab = { key = "cpx1…"; accept = [ "mylib" ]; };
     laptop  = { key = "cpx1…"; };
   };
-  lighthouses.vps = { url = "https://lh.example.net"; key = "cpx1…"; };
+  lighthouses.main = { url = "https://lh.example.net"; key = "cpx1…"; };
 };
 ```
 
-- No TOML, rosters, invites, or CA. Nix config is the single source of truth.
-- A daemon ignores its own entry, so one shared file works on every host.
-- `accept` lists the packages a node is trusted to build (`*` is a wildcard;
-  `[ "*" ]` accepts everything it signs). Every node is asked what it offers,
-  but only entries whose name is accepted from their publisher are used.
-  Matching is strict: a path is not let in for being a dependency.
-- Add: run `compadrix identity` on the new host, paste the string, deploy.
-- Revoke / rotate: edit the line, redeploy.
+- Nix configuration is the only source of truth. There are no rosters,
+  invites or certificate authorities.
+- A member ignores its own entry, so the same file works on every machine.
+- Listing a node lets it connect. `accept` additionally names the packages
+  that are trusted when **that** node built and signed them. A name matches a
+  store path named exactly that or that followed by `-<anything>`; `*` is a
+  wildcard, and `[ "*" ]` accepts everything the node signs.
+- Matching is strict: a path is not let in for being a dependency of an
+  accepted one.
+- Revoking or rotating a key is editing the line and redeploying.
 
-## Integrity
-
-- Publishers maintain a **manifest**: `{store path, narHash, narSize,
-  references, deriver}` per published path, signed (hybrid) by the publisher.
-- The consumer daemon verifies the manifest signature, then signs the narinfo
-  with a **local-only Nix key**. That key is the only compadrix key Nix trusts;
-  it is generated at runtime and added via
-  `nix.extraOptions = "!include /var/lib/compadrix/nix.conf"`.
-- Nix verifies the NAR against `NarHash`, which came from the signed manifest.
-- A malicious or compromised peer can at worst waste bandwidth.
-
-## Scope — only your packages
+## Publishing
 
 ```nix
-services.compadrix.publish = [ "myapp" "mytool" "mylib" ];
+services.compadrix.publish = [ "myapp" "mytool" ];
 ```
 
-- A Nix `post-build-hook` notifies the daemon (Unix socket) of finished builds.
-  Matches by derivation name are pinned with a GC root, added to the manifest,
-  and the manifest is re-signed.
-- Closure policy: publish the matched outputs plus every path in their closure
-  that is **not** available from cache.nixos.org (e.g. crane `cargoArtifacts`).
-- Peers exchange exact hash sets (small), so misses are answered from memory.
+- A Nix `post-build-hook` tells the daemon about every finished build through
+  a Unix socket and returns immediately.
+- If the output's name matches `publish`, the daemon takes its closure, drops
+  every path that is available upstream, registers a GC root, and adds the
+  rest to its manifest.
+- "Upstream" means signed by a key named in `upstreamKeys` (default
+  `cache.nixos.org-1`) or present in one of `upstreamCaches`.
+- The manifest lists `{store path, narHash, narSize, references, deriver}`
+  per path and is signed with the publisher's hybrid key. Its version follows
+  wall-clock time, so it never goes backwards even if state is lost.
+- `compadrix publish`, `unpublish` and `published` manage the list by hand.
+  `keepGenerations` keeps only the newest N builds per package.
+- Only local builds are published. A path that was fetched from a cache does
+  not run the hook.
 
-## Roles
+## Fetching
 
-| Role | Hosts | Behaviour |
-|---|---|---|
-| member | desktop, homelab, laptop | Fetches builds, re-shares what it holds, and builds and signs the packages in its `publish` list (if any). On mains power it stays up; on battery it exits when idle and is woken by its sockets. |
-| lighthouse | VPS | No node configuration. Discovery + hole-punch coordination + relay fallback. |
+Each member runs a binary cache for its local Nix on `127.0.0.1:37515`.
 
-## Local substituter (all node hosts)
+1. Nix asks for `<hash>.narinfo`. The cache reports `Priority: 50`, which
+   sorts after cache.nixos.org, so Nix only asks for paths upstream lacks and
+   a publisher can never shadow an upstream path.
+2. The daemon asks every reachable node what it offers (at most every 30 s)
+   and keeps, per publisher, the newest manifest whose signature verifies.
+   Only entries whose name is accepted from that publisher are used.
+3. A miss is answered from memory. A hit is answered with a narinfo signed by
+   a **local-only Nix key**, the only compadrix key Nix trusts. It is created
+   on the machine and reaches Nix through
+   `!include /var/lib/compadrix/nix.conf`.
+4. The NAR is streamed from any node that holds the path, zstd-compressed on
+   the wire and uncompressed on loopback. Nix checks it against the `NarHash`
+   from the signed manifest.
 
-- HTTP on `127.0.0.1:37515` implementing the Nix binary cache protocol:
-  `/nix-cache-info` (`Priority: 30`), `/<hash>.narinfo`, `/nar/<hash>.nar.zst`.
-- Miss → instant 404 from in-memory hash sets.
-- Hit → narinfo built from verified manifest, signed by local key; NAR streamed
-  from the publisher over QUIC.
+A member remembers the newest manifest of each publisher on disk and never
+adopts an older one, whoever delivers it.
+
+Two delays follow from this. A running member sees a new publication within
+30 seconds. And Nix itself remembers "not found" answers from a cache for an
+hour by default (`narinfo-cache-negative-ttl`), so a path asked for before it
+was published is not asked for again until that expires.
+
+## Re-sharing
+
+A member serves every path of a known manifest that is valid in its own
+store, and passes the publisher's signed manifest along with it. The receiver
+checks the publisher's signature and Nix checks the content, so the member
+that delivers the bytes needs no trust for them. A build therefore stays
+available while any member that has it is up, even if its publisher is not.
+
+## Staying up
+
+`stayAwake` decides when an idle member keeps running:
+
+| Value | Behaviour |
+|---|---|
+| `on-ac` (default) | Stay up on mains power; exit when idle on battery. |
+| `always` | Never exit when idle. |
+| `never` | Always exit when idle. |
+
+On NixOS the daemon starts at boot and is socket-activated: Nix asking for a
+path, or a finished build to publish, starts it again. A udev rule starts it
+when mains power is connected. A member that is not running cannot be woken
+by another member.
+
+## Finding each other
+
+1. Known addresses from `nodes.<name>.addrs`, if any.
+2. mDNS on the local network.
+3. A lighthouse: both members hold a connection to it, it relays their first
+   packets, and iroh then tries to establish a direct path, staying on the
+   relay if that fails.
 
 ## Lighthouse
 
@@ -122,169 +194,84 @@ services.compadrix.publish = [ "myapp" "mytool" "mylib" ];
 services.compadrix = {
   enable = true;
   mode = "lighthouse";
-  domain = "lh.example.net";
+  lighthouse.domain = "lh.example.net";
   openFirewall = true;
-  relay.rateLimit = "10MiB/s";
-  relay.quota = "5GiB/day";
 };
 ```
 
-- **Directory:** in-memory, short-TTL address records, each signed by the
-  node's hybrid key. Only the key owner can register its fingerprint.
-- **Address discovery + hole-punch coordination** via iroh (QAD + relay).
-- **Relay fallback:** forwards end-to-end encrypted packets only.
-- **Runtime allowlists:** each node, when registering, tells the relay which
-  fingerprints may send to it (from its own `nodes`). Held in memory only.
-- **Abuse limits:** per-client rate limit and daily quota, per-IP connection
-  cap. Optional shared `relay.requireToken` secret if abused.
-- Nodes pin the lighthouse key. A compromised lighthouse can see presence and
-  IPs or deny service; it cannot read or forge anything.
+- An embedded iroh relay. It routes by endpoint id, coordinates hole punching
+  and forwards end-to-end encrypted packets. It has no list of members.
+- **Pinning.** The lighthouse has its own `cpx1…` identity and proves it,
+  with a hybrid signature bound to the session, to members that set
+  `lighthouses.<name>.key`. A member does not dial peers through a pinned
+  lighthouse until it has done so.
+- **Limits.** A per-client rate limit in the relay; a daily byte quota and a
+  connection cap per source address (an IPv4 address or an IPv6 /64),
+  enforced by a small TCP proxy in front of the relay; an optional shared
+  access token.
+- **TLS.** Certificates come from `security.acme` or from files. Members can
+  also be given an extra CA for a lighthouse.
+- A compromised lighthouse can see which members are online and their
+  addresses, and can refuse service. It cannot read or forge traffic.
 
-## Discovery & connectivity
+Two limits of this design are worth knowing:
 
-1. mDNS on the LAN.
-2. Lighthouse lookup (signed address record).
-3. Direct QUIC via hole punching; fall back to relay after ~2 s.
-4. Lighthouse down → LAN still works.
+- Members enforce their own allowlists. A stranger can reach a member's
+  socket through the lighthouse and is dropped in the handshake.
+- Pinning proves that the lighthouse holds the key, not that the path to it
+  is direct. Something that transparently forwards to the real lighthouse
+  passes, and sees only what any network path sees: encrypted packets.
 
 ## Wire protocol — ALPN `compadrix/1`
 
+Messages are postcard-encoded, length-prefixed frames. One QUIC stream per
+request.
+
 ```
-Hello          { version, identity (full ML-DSA-87 pk), hybrid sig over exporter }
-Announcements  -> [ { publisher, publisher pk, signed manifest, have: [StoreHash] } ]
+Hello          { version, ML-DSA-87 public key, hybrid signature over the session }
+Announcements  -> [ { publisher, publisher key, signed manifest, have: [hash] } ]
 Nar            { hash } -> zstd byte stream
 ```
 
-One QUIC stream per request.
+Members of different protocol versions do not talk to each other.
 
-## CLI
+## Commands
 
-- `compadrix identity` — create/show this host's `cpx1…` identity.
-- `compadrix daemon` — member or lighthouse mode (from config).
-- `compadrix lighthouse` — run the lighthouse.
-- `compadrix status` — peers, connection path, latency, manifest versions.
-- `compadrix hook` — post-build-hook entry point.
+| Command | Purpose |
+|---|---|
+| `compadrix identity` | Print this machine's `cpx1…` identity. |
+| `compadrix status` | Show the other members, what they offer, and the lighthouses. |
+| `compadrix publish <path>…` | Publish store paths, whatever their name. |
+| `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
+| `compadrix published` | List the builds this member publishes. |
+| `compadrix daemon`, `init`, `hook` | Run by the NixOS module. |
 
-## Later
+## What a participant can do
 
-- Multi-source chunked downloads.
-- Content-addressed derivations.
+| Party | Can | Cannot |
+|---|---|---|
+| A node with packages in `accept` | Supply paths with those names that upstream lacks. Nix cannot verify such paths, so it is trusted to build them. | Supply any other path, or replace one upstream provides. |
+| A node without `accept` | Connect, fetch, and pass on other publishers' builds. | Have anything it built accepted. |
+| A lighthouse | See who is online; refuse service. | Read or alter traffic. |
+| A stranger | Reach a member's socket through a lighthouse. | Get past the handshake. |
 
----
+## Tested
 
-## Implementation status (v0.1.0)
+- Unit and integration tests for every crate, including two- and three-member
+  runs over real QUIC, a lighthouse with TLS, pinning, tokens and quotas.
+- Against real Nix: `nix copy` from a member's local cache accepts a path
+  with the local key trusted and rejects it otherwise.
+- A NixOS VM test with a lighthouse and three members: publishing by build
+  hook, fetching through a pinned, token-protected lighthouse, accept lists,
+  re-sharing after the publisher is switched off, idle exit and wake-up,
+  restarts, first-time setup, and hosts with a restricted `allowed-users`.
+  The lighthouse runs without TLS in that test.
 
-What the code in this repository does today, and where it deviates from the
-design above.
+## Not built or not tested
 
-### Implemented and tested
-
-**Cryptography and trust**
-
-- `cpx1…` identities derived from one 32-byte seed (HKDF → Ed25519 and
-  ML-DSA-87 seeds); hybrid signatures where both halves must verify.
-- Only hybrid post-quantum TLS 1.3 key exchange groups: X25519 + ML-KEM-1024
-  first (custom rustls group, private-use codepoint `0xFE42`), then the
-  standard X25519MLKEM768 (`0x11EC`), for peer QUIC connections and for HTTPS
-  to the lighthouse. Two compadrix ends always negotiate ML-KEM-1024;
-  X25519MLKEM768 is used only with a TLS peer that supports the standard
-  group and not the private one. Traffic relayed between nodes stays
-  end-to-end encrypted with ML-KEM-1024 either way. TLS 1.3 authenticates
-  the offered groups, so forcing the fallback means breaking
-  X25519MLKEM768. There is no classical-only group.
-- Hybrid handshake bound to the TLS session through the keying material
-  exporter; untrusted peers and mismatched ML-DSA fingerprints are rejected.
-- Signed manifests; consumer-side re-signing with a local-only Nix key that
-  Nix trusts through `!include /var/lib/compadrix/nix.conf`.
-- Manifest rollback protection that survives restarts: a node persists
-  each publisher's newest manifest and never adopts an older one, whoever
-  delivers it; publisher versions follow wall-clock time so they stay
-  monotonic even if its state is lost.
-
-**Publishing (any member)**
-
-- Post-build hook → name matching → closure minus upstream paths → GC root →
-  persisted, versioned manifest.
-- "Upstream" means: signed by one of `upstreamKeys`, or present in one of
-  `upstreamCaches` (asked through `nix path-info --store`).
-- `compadrix publish`, `unpublish` (by path or package name) and `published`.
-- `keepGenerations`: only the newest N builds per package stay published.
-
-**Every node**
-
-- Per-node `accept` lists: a member takes only the named packages (with `*`
-  wildcards) from each publisher, matched strictly by store path name.
-
-- Local binary cache (`Compression: none` on loopback; zstd on the wire),
-  instant misses from memory, lazy peer connections.
-- Re-sharing: a node serves every published path it holds, passing on the
-  original publisher's signed manifest. A fetch uses any node that offers
-  the path, so builds stay available when their publisher is offline.
-  Re-sharers need no trust: the publisher's signature and the NAR hash are
-  checked by the receiver.
-- Power awareness (`stayAwake`): on mains power a node stays up and shares;
-  on battery it exits when idle. Its sockets wake it when Nix asks for a
-  path or a build finishes, and plugging in the charger starts it again.
-- Identity and Nix key are created by a boot-time `compadrix-init` unit so
-  the Nix daemon sees the key.
-
-**Lighthouse**
-
-- Embedded iroh relay with no node configuration; nodes without any address
-  information connect through it.
-- Key pinning: the lighthouse has its own `cpx1…` identity and proves it
-  (hybrid signature bound to the session) before a node dials peers through
-  it. A lighthouse that fails the proof is not used.
-- TLS with the hybrid key exchange (certificate from `security.acme` or
-  files), optional extra CA per lighthouse.
-- Limits: per-client rate limit, per-source daily byte quota, per-source
-  connection cap, optional shared access token.
-
-**Packaging**
-
-- NixOS module for both modes (`member`, `lighthouse`); nix-darwin module
-  (members).
-- Verified against real Nix: `nix copy --from http://127.0.0.1:…` accepts a
-  path with the local key trusted and rejects it otherwise.
-- NixOS VM test (`checks.<system>.vm`): a lighthouse, a publisher and two
-  other nodes on four machines. A node finds the publisher through the
-  pinned, token-protected lighthouse and substitutes a build; unpublished
-  builds stay private; after the publisher is switched off a second node
-  gets the build from the first; an idle node exits and is restarted by its
-  socket. The lighthouse runs without TLS in this test.
-
-### Deviations from the design
-
-- **Substituter priority is 50, not 30.** Sorting after cache.nixos.org means
-  Nix only asks compadrix for paths upstream lacks, so a publisher can never
-  shadow an upstream path.
-- **No separate lighthouse directory or signed address records.** iroh's relay
-  already routes by endpoint id and coordinates hole punching, and every
-  connection is authenticated end to end, so a second directory would add
-  nothing.
-- **Allowlists are enforced by the nodes, not pushed to the relay.** iroh's
-  relay offers no per-destination filter. A stranger can reach a node's
-  socket through the relay but is dropped in the handshake.
-- **Quota and connection cap are per source address** (IPv4 address or IPv6
-  /64), not per client key: they are enforced by a metering TCP proxy in
-  front of the relay, which cannot see client keys.
-- **Lighthouse pinning proves key possession, not the relay path.** The proof
-  is made by an endpoint registered with the lighthouse's relay. A party that
-  transparently forwards to the real lighthouse would pass, and would see
-  exactly what any network path sees: end-to-end encrypted packets.
-- **Wire protocol** has `Announcements` and `Nar` requests only; `Has` is
-  redundant because an announcement lists exactly what a node holds.
-- The client keeps a fetched index for 30 s, so a new publication is visible
-  to an already-running client within that time. Note that Nix itself caches
-  "not found" answers (`narinfo-cache-negative-ttl`, one hour by default).
-
-### Not exercised
-
+- Content-addressed derivations, which would remove the need to trust a
+  publisher for the paths it builds.
 - The nix-darwin module and the macOS build have never been run.
-- mDNS discovery on a real LAN, and hole punching through real NAT.
-- ACME-issued certificates (TLS is tested with a self-signed certificate).
-
-### Later
-
-- Multi-source chunked downloads.
-- Content-addressed derivations.
+- mDNS on a real network, and hole punching through real NAT.
+- ACME-issued certificates; lighthouse TLS is tested with a self-signed one.
+- The udev rule that starts a member when power is connected.
