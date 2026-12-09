@@ -1,6 +1,6 @@
 //! The local HTTP binary cache that Nix talks to.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -10,23 +10,46 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use compadrix_core::{StoreHash, narinfo};
+use compadrix_core::{StoreHash, StorePath, narinfo};
 use compadrix_crypto::NixKey;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
 use crate::{
     activity::{Activity, Guarded},
+    lighthouse::Lighthouse,
     peers::Peers,
+    power::{StayAwake, on_battery},
+    publisher::{Root, matching_pattern},
 };
 
-#[derive(Debug)]
+/// The published builds, for status: read on demand from the publisher.
+pub type PublishedFn = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
+
 pub struct App {
     pub peers: Arc<Peers>,
     pub nix_key: NixKey,
     pub activity: Activity,
     pub identity: String,
     pub mode: String,
+    pub started: Instant,
+    pub stay_awake: StayAwake,
+    pub idle_timeout_secs: Option<u64>,
+    pub power_supplies: PathBuf,
+    /// The socket peers connect to.
+    pub bind: Option<SocketAddr>,
+    /// Package names published automatically (`publish`).
+    pub publish: Vec<String>,
+    pub published: PublishedFn,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("identity", &self.identity)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -38,6 +61,27 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// A lighthouse serves only its own status, on the same local address.
+pub fn lighthouse_router(lighthouse: Arc<Lighthouse>, started: Instant) -> Router {
+    Router::new().route(
+        "/compadrix/status",
+        get(move || async move {
+            let own = lighthouse.status();
+            Json(serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "mode": "lighthouse",
+                "uptime_secs": started.elapsed().as_secs(),
+                "identity": own.identity,
+                "http": own.http,
+                "https": own.https,
+                "quic": own.quic,
+                "identity_service_ready": own.identity_service_ready,
+                "open_connections": own.open_connections,
+            }))
+        }),
+    )
+}
+
 async fn cache_info(State(app): State<Arc<App>>) -> Response {
     let _guard = app.activity.guard();
     (
@@ -47,15 +91,49 @@ async fn cache_info(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
+/// Published builds per `publish` name; explicit publishes of other names
+/// count under `other`.
+fn published_by_name(roots: &[Root], names: &[String]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for root in roots {
+        let name = root
+            .path
+            .parse::<StorePath>()
+            .ok()
+            .and_then(|p| matching_pattern(p.name(), names).map(str::to_owned))
+            .unwrap_or_else(|| "other".to_owned());
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+}
+
 async fn status(State(app): State<Arc<App>>) -> Response {
     let _guard = app.activity.guard();
     let status = app.peers.status().await;
+    let roots = (app.published)();
     Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "identity": app.identity,
         "mode": app.mode,
+        "uptime_secs": app.started.elapsed().as_secs(),
         "nix_public_key": app.nix_key.public_string(),
+        "power": {
+            "on_battery": on_battery(&app.power_supplies),
+            "stay_awake": app.stay_awake.as_str(),
+            "idle_timeout_secs": app.idle_timeout_secs,
+        },
+        "network": {
+            "peer_port": app.bind.map(|b| b.port()),
+            "addresses": app.peers.addresses(),
+        },
+        "publishing": {
+            "names": app.publish,
+            "builds": roots.len(),
+            "by_name": published_by_name(&roots, &app.publish),
+        },
         "members": status.members,
         "lighthouses": status.lighthouses,
+        "refreshed_secs_ago": status.refreshed_secs_ago,
     }))
     .into_response()
 }

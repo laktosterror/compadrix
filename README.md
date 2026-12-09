@@ -91,7 +91,7 @@ fetches it from a peer instead of compiling.
 | Command | Purpose |
 |---|---|
 | `compadrix identity` | Print this host's `cpx1…` identity (created on first use). |
-| `compadrix status` | Show the other members, what they offer and publish, and the lighthouses. |
+| `compadrix status` | Show this host, its lighthouses (live relay connection, identity) and the other members (direct or relayed, round-trip time, what they offer). Exits 2 when something needs attention; `--json` for scripts. On a lighthouse: its relay and identity service. |
 | `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 | `compadrix published` | List what this publisher shares. |

@@ -140,7 +140,7 @@ pkgs.testers.runNixOSTest {
         client.fail(f"test -e {out}")
         client.wait_until_succeeds(f"nix-store --realise {out}", timeout=180)
         client.succeed(f"grep -q 'hello from myapp' {out}")
-        status = client.succeed("compadrix status")
+        status = client.succeed("compadrix status --json")
         print(status)
         assert '"verified"' in status, "lighthouse identity was not verified"
 
@@ -151,7 +151,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a published build outside the accept list is not fetched"):
         # The publisher shares it explicitly, but nodes accept only myapp.
         publisher.succeed(f"compadrix publish {other}")
-        client.wait_until_succeeds("compadrix status | grep -q '\"publishes\": 2'", timeout=120)
+        client.wait_until_succeeds("compadrix status --json | grep -q '\"publishes\": 2'", timeout=120)
         client.fail(f"nix-store --realise {other}")
 
     with subtest("a node re-shares what it fetched once the publisher is gone"):

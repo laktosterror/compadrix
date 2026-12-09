@@ -18,7 +18,7 @@ use compadrix_core::{
 use rustls::crypto::CryptoProvider;
 use tokio::io::AsyncRead;
 
-pub use node::{Node, NodeConfig, PeerConn, RelaySpec, Role};
+pub use node::{Node, NodeConfig, PathInfo, PeerConn, RelaySpec, RelayState, Role};
 pub use rpc::Handler;
 
 /// A stream of NAR bytes.

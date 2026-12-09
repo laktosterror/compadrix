@@ -19,7 +19,7 @@ use compadrix_store::Store;
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::net::{TcpListener, UnixListener};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     activity::Activity,
@@ -154,14 +154,39 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
             .lighthouse
             .as_ref()
             .context("lighthouse mode needs `lighthouse` settings")?;
-        let lighthouse = lighthouse::spawn(settings, &config.state_dir).await?;
+        let started = std::time::Instant::now();
+        let lighthouse = Arc::new(lighthouse::spawn(settings, &config.state_dir).await?);
+        // `compadrix status` on the lighthouse itself. Optional: a busy port
+        // must not keep the relay from running.
+        let status_server = match TcpListener::bind(config.listen).await {
+            Ok(listener) => {
+                let stop = cancel.clone();
+                let router = substituter::lighthouse_router(lighthouse.clone(), started);
+                Some(tokio::spawn(async move {
+                    let _ = axum::serve(listener, router)
+                        .with_graceful_shutdown(async move { stop.cancelled().await })
+                        .await;
+                }))
+            }
+            Err(e) => {
+                warn!(addr = %config.listen, error = %e, "status listener unavailable; `compadrix status` will not work here");
+                None
+            }
+        };
         let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
         tokio::select! {
             () = shutdown_signal() => {}
             () = cancel.cancelled() => {}
         }
         info!("lighthouse stopping");
-        return lighthouse.shutdown().await;
+        cancel.cancel();
+        if let Some(server) = status_server {
+            let _ = server.await;
+        }
+        return Arc::into_inner(lighthouse)
+            .context("lighthouse still in use at shutdown")?
+            .shutdown()
+            .await;
     }
 
     let (secret, nix_key) = init_state(&config.state_dir)?;
@@ -259,6 +284,13 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         Some(publisher)
     };
 
+    let published: substituter::PublishedFn = match &publisher {
+        Some(p) => {
+            let p = p.clone();
+            Arc::new(move || p.roots())
+        }
+        None => Arc::new(Vec::new),
+    };
     let sharing = Arc::new(Sharing::new(
         publisher,
         peers.clone(),
@@ -274,6 +306,13 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         activity: activity.clone(),
         identity: me.to_string(),
         mode: format!("{:?}", config.mode).to_lowercase(),
+        started: std::time::Instant::now(),
+        stay_awake: config.stay_awake,
+        idle_timeout_secs: config.idle_timeout_secs,
+        power_supplies: config.power_supplies.clone(),
+        bind: config.bind,
+        publish: config.publish.clone(),
+        published,
     });
     info!(
         substituter = %listener.local_addr().map_or_else(|_| config.listen.to_string(), |a| a.to_string()),

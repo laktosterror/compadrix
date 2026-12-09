@@ -85,9 +85,38 @@ pub struct Lighthouse {
     identity: NodeIdentity,
     http_addr: SocketAddr,
     https_addr: Option<SocketAddr>,
+    meter: Arc<Meter>,
+}
+
+/// What `compadrix status` shows on a lighthouse.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LighthouseOwnStatus {
+    pub identity: String,
+    pub http: SocketAddr,
+    pub https: Option<SocketAddr>,
+    pub quic: Option<SocketAddr>,
+    /// Whether the identity endpoint is registered with the relay, so
+    /// members that pin this lighthouse can verify it.
+    pub identity_service_ready: bool,
+    /// Connections open through the public sockets right now. Behind a
+    /// reverse proxy these include its pooled keep-alive connections.
+    pub open_connections: u64,
 }
 
 impl Lighthouse {
+    /// The lighthouse's view of itself, for `compadrix status`.
+    #[must_use]
+    pub fn status(&self) -> LighthouseOwnStatus {
+        LighthouseOwnStatus {
+            identity: self.identity.to_string(),
+            http: self.http_addr,
+            https: self.https_addr,
+            quic: self.server.quic_addr(),
+            identity_service_ready: self.node.online(),
+            open_connections: self.meter.open_connections(),
+        }
+    }
+
     /// The identity nodes can pin (`lighthouses.<name>.key`).
     #[must_use]
     pub const fn identity(&self) -> NodeIdentity {
@@ -183,7 +212,7 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
             .await
             .with_context(|| format!("binding {}", tls.https_bind))?;
         https_addr = Some(https.local_addr()?);
-        tasks.spawn(meter::serve(https, inner_https, meter));
+        tasks.spawn(meter::serve(https, inner_https, meter.clone()));
     }
 
     // The identity endpoint, registered with our own relay over loopback.
@@ -235,5 +264,6 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
         identity: secret.identity(),
         http_addr,
         https_addr,
+        meter,
     })
 }

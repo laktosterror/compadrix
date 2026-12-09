@@ -166,8 +166,10 @@ $ nix config show | grep -E '^(substituters|trusted-public-keys)'
 # must contain http://127.0.0.1:37515 and a key named compadrix-<host>-1
 
 $ compadrix status
-# "members": every other member, "connected": true for those that are up
-# "lighthouses": "connected": true, and "identity": "verified" if its key is pinned
+# Lighthouses: "relay  connected (home relay)" and "identity  verified"
+# Members: every other member, "connected" for those that are up
+# Exit status 0; 2 means something needs attention (the output says what).
+# `compadrix status --json` gives the same as JSON.
 ```
 
 Then prove one build travels end to end:
@@ -189,11 +191,11 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 
 | Symptom | Likely cause |
 |---|---|
-| A member shows `"connected": false` | It is off or asleep, the firewall blocks UDP 37516, or (across networks) the lighthouse is unreachable. |
-| Lighthouse shows `"identity": "mismatch"` | The pinned `key` is not the lighthouse's identity. Re-read it with `compadrix identity` on the lighthouse. |
-| Lighthouse shows `"connected": false` | This member cannot reach the lighthouse: DNS, certificate or firewall. TCP 443 and UDP 7842 must reach it. |
-| Lighthouse identity is not `verified` | `compadrix status` shows a `reason`, and the journal logs the same text once when the check first fails and again whenever the reason changes. On the lighthouse, the journal says `identity service ready` once members can verify it. |
-| Lighthouse shows `"connected": true` but `"identity": "no answer"` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
+| A member shows `not connected` | It is off or asleep, the firewall blocks UDP 37516, or (across networks) the lighthouse is unreachable. |
+| Lighthouse shows `identity  MISMATCH` | The pinned `key` is not the lighthouse's identity. Re-read it with `compadrix identity` on the lighthouse. |
+| Lighthouse shows `relay  not connected, retrying` | This member has no live connection to the lighthouse; the line shows the last error. Right after the daemon starts this can take a while. If it persists: DNS, certificate or firewall. TCP 443 and UDP 7842 must reach it. |
+| Lighthouse identity is not `verified` | `compadrix status` says why after the identity state, and the journal logs the same text once when the check first fails and again whenever the reason changes. On the lighthouse, the journal says `identity service ready` once members can verify it. |
+| Lighthouse shows `relay  connected` but `identity  no answer` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
 | Lighthouse is behind a reverse proxy and unreachable | Members offer only hybrid post-quantum key exchange: X25519 + ML-KEM-1024, then the standard X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
 | Nix builds instead of fetching | The two machines want different store paths (compare `outPath`), the name is missing from `publish` or `accept`, or the publisher has not built it yet. |
 | It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |

@@ -19,6 +19,16 @@ pub enum StayAwake {
 }
 
 impl StayAwake {
+    /// The configuration spelling (`on-ac`, `always`, `never`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnAc => "on-ac",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
     /// Whether an idle daemon may exit right now.
     #[must_use]
     pub fn may_exit(self, power_supplies: &Path) -> bool {

@@ -75,6 +75,22 @@ impl Default for PeerSettings {
 pub struct MemberStatus {
     pub name: String,
     pub connected: bool,
+    /// `direct` or `relay`, while connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<&'static str>,
+    /// The peer's address on a direct path, or the lighthouse's name on a
+    /// relayed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Round-trip time on the current path, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    /// Why the last attempt to reach it failed, while not connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Seconds since that failed attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attempt_secs_ago: Option<u64>,
     /// Store paths it could serve at the last refresh: its own builds and
     /// ones it fetched from others.
     pub offers: usize,
@@ -82,14 +98,21 @@ pub struct MemberStatus {
     pub publishes: usize,
     /// How many of those this member accepts (see `accept`).
     pub accepted: usize,
+    /// The configured `accept` patterns for this member.
+    pub accept: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LighthouseStatus {
     pub name: String,
     pub url: String,
-    /// Whether this node holds a connection to the lighthouse.
+    /// Whether this member holds a live connection to the lighthouse.
     pub connected: bool,
+    /// Whether it is this member's home relay, the one kept connected.
+    pub home_relay: bool,
+    /// The most recent error connecting to it, while not connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_error: Option<String>,
     /// Whether the lighthouse proved the pinned key: `verified`,
     /// `not pinned`, `not checked yet`, `no answer` (its identity service
     /// did not respond, which is also what a wrong pinned key looks like;
@@ -99,12 +122,18 @@ pub struct LighthouseStatus {
     /// Why the identity is not verified, when it is not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Seconds until the identity is checked again, when a check is due.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Status {
     pub members: Vec<MemberStatus>,
     pub lighthouses: Vec<LighthouseStatus>,
+    /// Seconds since the members were last asked what they offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refreshed_secs_ago: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +162,7 @@ fn explain_failed_proof(connected: bool, error: &NetError) -> (Proof, &'static s
         ),
         _ if !connected => (
             Proof::NoAnswer,
-            "this member has no connection to the lighthouse (network, DNS, certificate, or a proxy in front of it)",
+            "this member has no live connection to the lighthouse yet (still connecting, or blocked by network, DNS, certificate, or a proxy in front of it)",
         ),
         NetError::Timeout("lighthouse connect") | NetError::Connect(_) => (
             Proof::NoAnswer,
@@ -175,6 +204,8 @@ struct State {
     proofs: Vec<(Proof, Option<Instant>)>,
     /// Why each lighthouse's identity is not verified, if it is not.
     proof_notes: Vec<Option<String>>,
+    /// When each unreachable member last failed, and why.
+    errors: HashMap<NodeIdentity, (Instant, String)>,
 }
 
 #[derive(Debug)]
@@ -485,6 +516,7 @@ impl Peers {
             };
             match result {
                 Ok(announcements) => {
+                    state.errors.remove(&spec.identity);
                     if state.failed_until.remove(&spec.identity).is_some() {
                         info!(member = %spec.name, "member is reachable again");
                     }
@@ -498,6 +530,9 @@ impl Peers {
                 }
                 Err(e) => {
                     state.conns.remove(&spec.identity);
+                    state
+                        .errors
+                        .insert(spec.identity, (Instant::now(), e.to_string()));
                     // Say so once, not on every retry.
                     if state
                         .failed_until
@@ -610,23 +645,58 @@ impl Peers {
         last_error.map_or(Ok(None), Err)
     }
 
+    /// The direct addresses this member advertises to others.
+    #[must_use]
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.node.direct_addrs()
+    }
+
+    /// The name of the lighthouse at `url`, for showing relayed paths.
+    fn lighthouse_name(&self, url: &str) -> String {
+        let norm = |u: &str| u.trim_end_matches('/').to_owned();
+        self.lighthouses
+            .iter()
+            .find(|l| norm(&l.url) == norm(url))
+            .map_or_else(|| url.to_owned(), |l| l.name.clone())
+    }
+
     pub async fn status(&self) -> Status {
         self.refresh().await;
         let index = self.index();
         let known = self.known();
         let state = self.state.lock().await;
+        let now = Instant::now();
+        let secs = |d: Duration| d.as_secs();
         Status {
             members: self
                 .peers
                 .iter()
                 .map(|spec| {
                     let published = known.get(&spec.identity).map(|k| &k.manifest.entries);
+                    let conn = state.conns.get(&spec.identity).filter(|c| c.is_alive());
+                    let path = conn.and_then(PeerConn::path);
+                    let error = conn
+                        .is_none()
+                        .then(|| state.errors.get(&spec.identity))
+                        .flatten();
                     MemberStatus {
                         name: spec.name.clone(),
-                        connected: state
-                            .conns
-                            .get(&spec.identity)
-                            .is_some_and(PeerConn::is_alive),
+                        connected: conn.is_some(),
+                        path: path
+                            .as_ref()
+                            .map(|p| if p.direct { "direct" } else { "relay" }),
+                        via: path.as_ref().map(|p| {
+                            if p.direct {
+                                p.addr.clone()
+                            } else {
+                                self.lighthouse_name(&p.addr)
+                            }
+                        }),
+                        rtt_ms: path
+                            .as_ref()
+                            .map(|p| u64::try_from(p.rtt.as_millis()).unwrap_or(u64::MAX)),
+                        last_error: error.map(|(_, e)| e.clone()),
+                        last_attempt_secs_ago: error.map(|(at, _)| secs(now.duration_since(*at))),
                         offers: index.offers.get(&spec.identity).copied().unwrap_or(0),
                         publishes: published.map_or(0, Vec::len),
                         accepted: published.map_or(0, |entries| {
@@ -635,6 +705,7 @@ impl Peers {
                                 .filter(|e| name_matches(e.path.name(), &spec.accept))
                                 .count()
                         }),
+                        accept: spec.accept.clone(),
                     }
                 })
                 .collect(),
@@ -642,20 +713,27 @@ impl Peers {
                 .lighthouses
                 .iter()
                 .zip(state.proofs.iter().zip(&state.proof_notes))
-                .map(|(l, ((proof, _), note))| LighthouseStatus {
-                    reason: note.clone(),
-                    name: l.name.clone(),
-                    url: l.url.clone(),
-                    connected: self.node.relay_connected(&l.url),
-                    identity: match proof {
-                        Proof::Unpinned => "not pinned",
-                        Proof::Pending => "not checked yet",
-                        Proof::Verified => "verified",
-                        Proof::NoAnswer => "no answer",
-                        Proof::Rejected => "mismatch",
-                    },
+                .map(|(l, ((proof, retry_at), note))| {
+                    let relay = self.node.relay_state(&l.url);
+                    LighthouseStatus {
+                        reason: note.clone(),
+                        name: l.name.clone(),
+                        url: l.url.clone(),
+                        connected: relay.connected,
+                        home_relay: relay.home,
+                        relay_error: relay.last_error,
+                        identity: match proof {
+                            Proof::Unpinned => "not pinned",
+                            Proof::Pending => "not checked yet",
+                            Proof::Verified => "verified",
+                            Proof::NoAnswer => "no answer",
+                            Proof::Rejected => "mismatch",
+                        },
+                        retry_in_secs: retry_at.map(|t| secs(t.saturating_duration_since(now))),
+                    }
                 })
                 .collect(),
+            refreshed_secs_ago: state.refreshed.map(|t| secs(now.duration_since(t))),
         }
     }
 

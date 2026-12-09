@@ -15,6 +15,7 @@ use compadrix_core::{
 use compadrix_crypto::SecretIdentity;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Watcher as _,
     endpoint::{Connection, presets},
     tls::CaTlsConfig,
 };
@@ -43,6 +44,28 @@ impl RelaySpec {
             token: None,
         }
     }
+}
+
+/// The live state of this endpoint's connection to a relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayState {
+    /// Whether a connection to the relay is established right now.
+    pub connected: bool,
+    /// Whether the relay is this endpoint's home relay. Only the home relay
+    /// is kept connected; others are used only when a peer needs them.
+    pub home: bool,
+    /// The most recent connection error, while not connected.
+    pub last_error: Option<String>,
+}
+
+/// The network path a peer connection currently uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathInfo {
+    /// `true` for a direct IP path, `false` through a relay.
+    pub direct: bool,
+    /// The peer's IP address and port, or the relay URL.
+    pub addr: String,
+    pub rtt: Duration,
 }
 
 /// What kind of connections an endpoint accepts.
@@ -176,11 +199,52 @@ impl Node {
             .is_ok()
     }
 
-    /// Whether this endpoint currently holds a connection to the lighthouse
-    /// relay at `url`.
+    /// Whether this endpoint currently holds a live connection to the
+    /// lighthouse relay at `url`. Being the configured home relay is not
+    /// enough: the connection must be established.
     #[must_use]
     pub fn relay_connected(&self, url: &str) -> bool {
-        parse_relay(url).is_ok_and(|url| self.endpoint.addr().relay_urls().any(|u| *u == url))
+        self.relay_state(url).connected
+    }
+
+    /// The live state of the connection to the relay at `url`.
+    #[must_use]
+    pub fn relay_state(&self, url: &str) -> RelayState {
+        let not_home = RelayState {
+            connected: false,
+            home: false,
+            last_error: None,
+        };
+        let Ok(url) = parse_relay(url) else {
+            return not_home;
+        };
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .find(|s| *s.url() == url)
+            .map_or(not_home, |s| RelayState {
+                connected: s.is_connected(),
+                home: true,
+                last_error: s.last_error().map(|e| e.to_string()),
+            })
+    }
+
+    /// Whether any home relay connection is established right now.
+    #[must_use]
+    pub fn online(&self) -> bool {
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .any(iroh::endpoint::RelayStatus::is_connected)
+    }
+
+    /// The direct addresses this endpoint advertises: its bound sockets and
+    /// any public address learned from a lighthouse.
+    #[must_use]
+    pub fn direct_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint.addr().ip_addrs().copied().collect()
     }
 
     /// Start or stop dialing peers through the lighthouse at `url`.
@@ -338,6 +402,18 @@ impl PeerConn {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none()
+    }
+
+    /// The path the connection currently sends data on.
+    #[must_use]
+    pub fn path(&self) -> Option<PathInfo> {
+        let paths = self.conn.paths();
+        let path = paths.iter().find(iroh::endpoint::Path::is_selected)?;
+        Some(PathInfo {
+            direct: path.is_ip(),
+            addr: path.remote_addr().to_string(),
+            rtt: path.rtt(),
+        })
     }
 
     /// Ask the peer what it offers. The announcements are **unverified**:

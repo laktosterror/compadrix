@@ -17,6 +17,8 @@ use compadrix_daemon::{IDENTITY_FILE, config::Config, publisher::HookReply};
 use compadrix_store::NixCli;
 use tokio_util::sync::CancellationToken;
 
+mod status;
+
 const DEFAULT_STATE_DIR: &str = "/var/lib/compadrix";
 
 #[derive(Debug, Parser)]
@@ -78,12 +80,32 @@ enum Command {
         #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
         socket: Option<PathBuf>,
     },
-    /// Show the other members, what they offer, and the lighthouses.
+    /// Show this host, its lighthouses and the other members (on a
+    /// lighthouse: its relay and identity service).
+    ///
+    /// Exits with status 2 when something needs attention: a pinned
+    /// lighthouse is not verified, or no configured member is connected.
     Status {
         #[arg(long, default_value = "127.0.0.1:37515")]
         addr: SocketAddr,
+        /// Print the daemon's JSON instead, for scripts.
+        #[arg(long)]
+        json: bool,
     },
 }
+
+/// `compadrix status` found something that needs attention; the report
+/// itself has already been printed.
+#[derive(Debug)]
+struct Unhealthy;
+
+impl std::fmt::Display for Unhealthy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("status needs attention")
+    }
+}
+
+impl std::error::Error for Unhealthy {}
 
 fn send_hook(
     socket: &Path,
@@ -132,7 +154,7 @@ fn hook_reply(socket: Option<PathBuf>, op: &str, targets: &[String]) -> Result<H
     Ok(reply)
 }
 
-fn status(addr: SocketAddr) -> Result<()> {
+fn status(addr: SocketAddr, json: bool) -> Result<()> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .with_context(|| format!("is the daemon running? cannot reach {addr}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -151,8 +173,21 @@ fn status(addr: SocketAddr) -> Result<()> {
         );
     }
     let value: serde_json::Value = serde_json::from_str(body.trim())?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let color = {
+        use std::io::IsTerminal as _;
+        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    };
+    let (text, healthy) = status::render(&value, status::Style::new(color));
+    print!("{text}");
+    if healthy {
+        Ok(())
+    } else {
+        Err(Unhealthy.into())
+    }
 }
 
 /// What compadrix logs by default, for members and lighthouses alike.
@@ -253,13 +288,14 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::Status { addr } => status(addr),
+        Command::Status { addr, json } => status(addr, json),
     }
 }
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.is::<Unhealthy>() => ExitCode::from(2),
         Err(e) => {
             eprintln!("compadrix: {e:#}");
             ExitCode::FAILURE

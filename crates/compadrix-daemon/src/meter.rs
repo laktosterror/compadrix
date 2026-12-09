@@ -79,6 +79,14 @@ impl Meter {
             .is_some_and(|q| usage.bytes >= q)
     }
 
+    /// Connections open through the proxy right now, from all sources.
+    #[must_use]
+    pub fn open_connections(&self) -> u64 {
+        self.usage.lock().map_or(0, |all| {
+            all.values().map(|u| u64::from(u.connections)).sum()
+        })
+    }
+
     /// Register a new connection; `false` if the source is over a limit.
     pub fn admit(&self, source: Source, day: u64) -> bool {
         let Ok(mut all) = self.usage.lock() else {

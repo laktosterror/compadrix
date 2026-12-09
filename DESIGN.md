@@ -239,7 +239,7 @@ Members of different protocol versions do not talk to each other.
 | Command | Purpose |
 |---|---|
 | `compadrix identity` | Print this machine's `cpx1…` identity. |
-| `compadrix status` | Show the other members, what they offer, and the lighthouses. |
+| `compadrix status` | Show this host, its lighthouses and the other members; `--json` for scripts. |
 | `compadrix publish <path>…` | Publish store paths, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 | `compadrix published` | List the builds this member publishes. |
