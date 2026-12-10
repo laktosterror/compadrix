@@ -1,25 +1,42 @@
 # compadrix
 
 A peer-to-peer Nix binary cache for **your own packages**. Machines you trust
-share builds directly with each other — on the LAN, or through NAT with the
-help of an optional lighthouse you host yourself.
+share their builds directly with each other, so only one of them has to
+compile.
 
-- **Scoped.** Only paths that carry a package name you list are published:
-  the build and same-named parts of its closure such as crane's
-  `myapp-deps`. Nothing cache.nixos.org already has, and no other dependencies
-  unless you ask for them.
-- **Post-quantum.** Ed25519 **and** ML-DSA-87 signatures (both must verify),
-  X25519MLKEM768 key exchange, and nothing else.
-- **Declarative.** Trusting a node is one line of Nix config.
-- **Peer to peer.** Every node re-shares what it has fetched, so a build stays
-  available when the machine that made it is off. Only publishers' signatures
-  are trusted, whoever delivers the bytes.
-- **Power-aware.** A node stays up and shares on mains power; on battery it
-  exits when idle and is woken on demand.
+See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
+[HANDOVER.md](HANDOVER.md) for step-by-step installation.
 
-See [DESIGN.md](DESIGN.md) for how it works and what is and is not tested,
-and [HANDOVER.md](HANDOVER.md) for step-by-step installation instructions written
-for an agent.
+## What it does
+
+- **Shares only what you name.** A member publishes the packages listed in
+  `publish`, never what cache.nixos.org already has.
+- **Copies ahead of time.** When a member publishes a build, the members
+  that are up take a copy of it. A later rebuild finds it in the store and
+  neither downloads nor compiles.
+- **Keeps it tidy.** Only the latest build of a package is copied, and of
+  one package only the highest version on offer. A machine still on an old
+  version does not fill the others with it.
+- **Serves from anyone.** Every member re-shares what it holds, so a build
+  stays available when the machine that made it is off.
+- **Works across networks.** Members find each other on the local network
+  by themselves. An optional lighthouse you host lets them connect from
+  anywhere, directly when the networks allow it and relayed otherwise.
+- **Is declarative.** Trusting a member is one line of Nix config: its name
+  and its key.
+- **Is post-quantum.** Signatures are Ed25519 **and** ML-DSA-87; both must
+  verify. Key exchange is X25519MLKEM768 and nothing else.
+- **Is power-aware.** A member stays up on mains power. On battery it exits
+  when idle and is woken when needed.
+
+## Roles
+
+| Role | What it does |
+|---|---|
+| **Member** | Fetches builds, re-shares what it holds, and publishes its own builds of the packages it names. |
+| **Lighthouse** | Lets members reach each other across networks. Needs a public address; knows nothing about the members. |
+
+A machine can be either or both. A group can have several lighthouses.
 
 ## Quick start (NixOS)
 
@@ -29,13 +46,13 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
 # …and add compadrix.nixosModules.default to each host's modules.
 ```
 
-1. Enable it everywhere and deploy once, so every host creates its identity:
+1. Enable it on every machine and deploy once, so each creates its identity:
 
    ```nix
    services.compadrix.member.enable = true;   # lighthouse.enable on a lighthouse
    ```
 
-2. On each host, read its identity:
+2. Read each machine's identity:
 
    ```console
    $ sudo compadrix identity                # on a member
@@ -43,7 +60,7 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
    cpx1…
    ```
 
-3. Put the identities in one shared file and import it on every host:
+3. Put the identities in one file and import it on every member:
 
    ```nix
    # compadrix-members.nix
@@ -53,127 +70,151 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
        homelab = { key = "cpx1…"; accept = [ "mylib" ]; };
        laptop  = { key = "cpx1…"; };
      };
-     # optional, for use outside the LAN
+     # optional, for use across networks
      services.compadrix.lighthouses.vps = {
        url = "https://lh.example.net";
-       key = "cpx1…"; # `compadrix identity` on the lighthouse
+       key = "cpx1…";
      };
    }
    ```
 
-4. Configure each host. A machine can be a member, a lighthouse, or both. A
-   member publishes if it lists packages in `publish`:
+   `accept` lists the packages you trust that machine to build for you.
+
+4. Configure each machine and deploy again:
 
    ```nix
-   # desktop: build, sign and share these packages
+   # builds and shares these packages
    services.compadrix = {
      member.enable = true;
-     publish = [ "myapp" "mytool" "mylib" ];
+     publish = [ "myapp" "mytool" ];
      openFirewall = true;
    };
 
-   # laptop: fetch and re-share
+   # only fetches and re-shares
    services.compadrix = { member.enable = true; openFirewall = true; };
 
-   # small VPS: lighthouse only — note: no members configured
+   # lighthouse on a small server
    services.compadrix = {
      lighthouse.enable = true;
-     lighthouse.domain = "lh1.example.net";
-     openFirewall = true;
-   };
-
-   # always-on machine: member and lighthouse, keeps a copy of everything
-   services.compadrix = {
-     member.enable = true;
-     replicate = "always";
-     lighthouse.enable = true;
-     lighthouse.domain = "lh2.example.net";
+     lighthouse.domain = "lh.example.net";
      openFirewall = true;
    };
    ```
 
-From then on, anything a publisher builds whose name is `myapp` or starts
-with `myapp-` is offered to the other members. `nix build` on the laptop
-fetches it from a peer instead of compiling.
+From then on, a build named `myapp` or `myapp-<something>` made on a
+publishing member is offered to the others. Run `compadrix status` on each
+member to check.
+
+For a build to be reused, both machines must evaluate the package to the
+**same store path**: same source revision, same nixpkgs, same architecture.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `compadrix identity` | Print this host's member identity (created on first use). `--lighthouse` prints its lighthouse identity. |
-| `compadrix status` | Print this host, the other members and its lighthouses as tables, with shortened keys for a quick comparison, the compadrix version each one runs, and notes on anything that needs attention. Exits 2 when something does; `--json` for scripts. On a lighthouse: its relay and identity service. |
-| | The REACH block says what this machine found out about its own network: the public IPv4 and IPv6 address the lighthouses see, whether the router shows each lighthouse a different address (known only with two lighthouses), where local discovery runs, and a verdict such as `outgoing UDP looks blocked` or `difficult NAT`. |
-| `compadrix status --live` | The same, kept up to date on screen until `q` or Ctrl-C, with the most recent events. Answers at once. |
-| `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
+| `compadrix status` | This machine, the other members and the lighthouses: connection, path, version and what each offers. Exits 2 when something needs attention. `--json` for scripts. |
+| `compadrix status --live` | The same, kept up to date until `q` or Ctrl-C, with recent events. |
+| `compadrix identity` | Print this machine's identity. `--lighthouse` for its lighthouse identity. |
+| `compadrix published` | List what this member shares. |
+| `compadrix publish <path>…` | Share store paths explicitly, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
-| `compadrix published` | List what this publisher shares. |
-| `compadrix daemon --config <file>` | Run the daemon (the module does this). |
-| `compadrix hook` | Nix `post-build-hook` entry point (the module wires this). |
+
+### Reading the status
+
+- **VERSION** is what each member and lighthouse runs. `(incompatible)`
+  after a member's version means the two cannot work together until both
+  are updated.
+- **PATH** is `direct` or `relay <lighthouse>`.
+- **copies** lists builds held for others as `in use` or `held`.
+- **REACH** says what this machine found out about its own network: its
+  public addresses, whether the router shows each lighthouse a different
+  address (known only with two lighthouses), and a verdict such as `direct
+  connections should work`, `outgoing UDP looks blocked` or `difficult NAT`.
 
 ## Options worth knowing
 
 | Option | Default | Purpose |
 |---|---|---|
-| `publish` | `[ ]` | Package names a publisher shares. |
-| `members.<name>.accept` | `[ ]` | Packages accepted when that node built them. `*` is a wildcard. |
-| `publishDependencies` | `false` | Also share differently named, non-upstream paths a build depends on. |
-| `keepGenerations` | `null` | Keep only the newest N builds per package. |
-| `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
-| `replicate` | `on-ac` | Fetch a copy of the latest build of each package other members announce: `off`, `on-ac` or `always`. Older builds are fetched only on demand. |
+| `publish` | `[ ]` | Package names this member shares. |
+| `members.<name>.accept` | `[ ]` | Packages accepted when that member built them. `*` is a wildcard. |
+| `members.<name>.addrs` | `[ ]` | Known addresses of a member, such as a forwarded port or a VPN address. |
+| `replicate` | `on-ac` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. |
 | `replicateOnly` | `[ ]` | Package names to copy; empty copies everything accepted. |
-| `stayAwake` | `on-ac` | Stay up and share on mains power; exit when idle on battery. `always` and `never` override. |
-| `idleTimeout` | `300` | Idle seconds before a node on battery exits. |
+| `keepGenerations` | `null` | Publish only the newest N builds per package. |
+| `publishDependencies` | `false` | Also share differently named, non-upstream paths a build depends on. |
+| `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
+| `stayAwake` | `on-ac` | Stay up on mains power and exit when idle on battery. `always` and `never` override. |
+| `mdns` | `true` | Find members on the local network. |
+| `openFirewall` | `false` | Open the ports members need. Required for local discovery. |
 | `lighthouses.<name>.key` | `null` | Pin the lighthouse's identity. |
 | `lighthouses.<name>.tokenFile` | `null` | Token for a lighthouse that requires one. |
-| `lighthouse.quota` | 5 GiB | Bytes per source address per day. |
-| `lighthouse.rateLimit` | 10 MiB/s | Per-client relay rate limit. |
-| `lighthouse.tokenFile` | `null` | Require a shared token from every client. |
+| `lighthouse.quota` | 5 GiB | Relayed bytes per source address per day. |
+| `lighthouse.tokenFile` | `null` | Require a shared token from every member. |
 
-Nix remembers "not found" answers from substituters for an hour
-(`narinfo-cache-negative-ttl`). If a laptop asked for a path before a
-publisher had built it, lower that setting or wait before retrying.
+Nix remembers "not found" answers from caches for an hour
+(`narinfo-cache-negative-ttl`). If a machine asked for a build before it was
+published, wait or lower that setting.
 
-## Building compadrix once
+## Updating
 
-compadrix can share its own builds. Add it to a publishing member's list:
-
-```nix
-services.compadrix.publish = [ "myapp" "mytool" "compadrix" ];
-```
-
-The package is built with [crane](https://crane.dev), which compiles the
-dependencies as a separate store path (`compadrix-deps`). That path matches the
-`compadrix` name, so it is published too: another machine building a different
-revision fetches the compiled dependencies and only compiles compadrix's own
-crates.
+Update all members together: `nix flake update compadrix`, then redeploy.
+Members whose protocol versions differ do not work together, and
+`compadrix status` marks the other one `(incompatible)`. A lighthouse can be
+updated at any time.
 
 ## Logs
 
-`journalctl -u compadrix` shows what a node does in plain terms: what it
-publishes, what it fetches and from whom, and when a node or lighthouse
-becomes unreachable (reported once, not on every retry). During end-to-end
-testing the default is `info` for everything, networking libraries included
-(except two parts of the relay that only report client-side events: its
-HTTP server is off, and its per-client handlers log only errors, so a member
-that disconnects is not reported as a warning). Set `COMPADRIX_LOG` to
-change it, for example `COMPADRIX_LOG=debug`, or
-`COMPADRIX_LOG=error,compadrix_daemon=info` for the quiet setting.
-
-What a member logs at `info`:
+`journalctl -u compadrix` says in plain terms what a member does. Set
+`COMPADRIX_LOG=debug` for more.
 
 | Event | Example |
 |---|---|
-| Found on the local network | `found a member on the local network (mDNS) member=desktop addresses=[…]` |
-| Connections | `connected member=desktop path=direct ip:…`, `member connected to this one`, `connection path changed` |
-| Stuck on the relay | `still connected through the relay after a minute: no direct path (UDP may be blocked on one side)` |
-| Nix asking | `Nix asked for a build a member offers build=myapp-1.0` (misses are `debug`) |
-| Transfers | `fetching path=… from=desktop`, `sending a build this member published build=… to=laptop` |
-| Publishing | `published build=…`, `announced the change to the members that are up`, `member announced that its published builds changed` |
-| Copies | `copied a published build build=… from=desktop`, and after a switch to a configuration that uses one: `a copied build is now in use here: no download or build was needed` |
-| Network changes | `local network discovery (mDNS) is active on these addresses`, `this machine's network changed: connecting to the members again`, `announced the change to members that came back` |
-| Lighthouse | `connected to lighthouse`, `lost the connection to lighthouse`, identity check results |
-| Addresses | `public address discovered`, or a warning when none is found |
-| Power | `now on battery: this member will exit when idle`, `now on mains power` |
+| Found on the local network | `found a member on the local network (mDNS) member=desktop` |
+| Connections | `connected member=desktop path=direct …`, `member connected to this one` |
+| Stuck on the relay | `still connected through the relay after a minute: no direct path` |
+| Publishing | `published build=…`, `announced the change to the members that are up` |
+| Copies | `copied a published build build=… from=desktop` |
+| A copy saved work | `a copied build is now in use here: no download or build was needed` |
+| Fetching on demand | `Nix asked for a build a member offers`, `fetching path=… from=desktop` |
+| Network changes | `this machine's network changed: connecting to the members again` |
+| Version mismatch | `turned a member away … update all members together` |
+| Lighthouse | `connected to lighthouse`, `lighthouse proved its identity` |
+| Power | `now on battery: this member will exit when idle` |
+
+## Sharing compadrix itself
+
+Add `compadrix` to a publishing member's `publish` list. The package is
+built with [crane](https://crane.dev), so the compiled dependencies are a
+separate build (`compadrix-deps`) that is shared too.
+
+## Security notes
+
+- A member is trusted to build the packages you list under `accept` for it,
+  and nothing else. Nix cannot verify the contents of such builds, so list
+  only what you would let that machine build for you.
+- Only a publisher's signature is trusted, whoever delivers the bytes.
+- compadrix sorts after cache.nixos.org, so a member cannot replace a path
+  that upstream provides.
+- The ML-DSA and ML-KEM implementations are the RustCrypto `ml-dsa` and
+  `ml-kem` crates, which have **not been independently audited**. Every use
+  is hybrid with a classical algorithm.
+- The identity strings (`cpx1…`) are public keys and safe to commit. The
+  files `identity.key` and `nix-key.secret` are not.
+
+## Not tested outside a VM
+
+Hole punching through a real NAT, local discovery on a real network,
+Let's Encrypt certificates on a lighthouse, and the nix-darwin module.
+
+## Areas to explore
+
+- **Getting past a difficult NAT.** IPv6 on members and lighthouse; one
+  member with a forwarded UDP port and its public address in `addrs`; a
+  shared VPN address in `addrs`; port mapping switched on in the router.
+- **A relay close to home.** A lighthouse on the home network, or members
+  relaying for each other.
+- **A cache held by the daemon** instead of the Nix store, for machines
+  that only serve others.
 
 ## Development
 
@@ -181,53 +222,17 @@ What a member logs at `info`:
 $ nix develop
 $ cargo test --workspace
 $ cargo clippy --all-targets
+$ nix flake check        # tests, clippy and two NixOS VM tests
 ```
-
-With Nix: `nix build` builds the package (tests are not part of it),
-`nix flake check` runs the tests, clippy and the VM test.
-
-Workspace layout:
 
 | Crate | Contents |
 |---|---|
-| `compadrix-core` | Pure types: store paths, nix32, narinfo, manifest, identity string, wire messages |
-| `compadrix-crypto` | Hybrid identity and signatures, the TLS key exchange group, the local Nix signing key |
-| `compadrix-store` | Nix store access (`nix` CLI) and an in-memory store for tests |
-| `compadrix-net` | iroh endpoint, session-bound hybrid handshake, manifest/NAR requests |
-| `compadrix-daemon` | Substituter HTTP server, publisher, hook socket, lighthouse and its metering proxy |
+| `compadrix-core` | Store paths, narinfo, manifest, identity string, wire messages |
+| `compadrix-crypto` | Hybrid identity and signatures, the key exchange group, the local Nix key |
+| `compadrix-store` | Nix store access and an in-memory store for tests |
+| `compadrix-net` | Transport, handshake, local discovery, requests |
+| `compadrix-daemon` | Local cache server, publisher, copies, lighthouse |
 | `compadrix` | The CLI |
-
-## Security notes
-
-- The ML-DSA and ML-KEM implementations are the RustCrypto `ml-dsa` and
-  `ml-kem` crates, which have **not been independently audited**. Every use is
-  hybrid with a classical algorithm, so a flaw in them alone does not break
-  compadrix.
-- A member decides per node which packages it accepts (`accept`). A node can
-  only supply paths with those names, and only ones upstream caches do not
-  have. For those names it is trusted to build: Nix cannot verify the contents
-  of such paths, so list only what you would let that machine build for you.
-  `accept = [ "*" ]` trusts a node for everything it signs.
-- Names are matched strictly. A runtime dependency that is not upstream and
-  has another name must be listed too, or Nix builds it locally.
-- The local substituter sorts after cache.nixos.org, so a publisher cannot
-  replace a path that upstream provides.
-
-## Areas to explore
-
-Not built. Ideas for making direct connections more likely. `compadrix
-status` already says why they fail, under REACH.
-
-- **Getting past a difficult NAT with what exists.** IPv6 on the members and
-  the lighthouse, so there is no NAT to punch; one member with a forwarded
-  UDP port and its public address in `members.<name>.addrs`; a VPN address in
-  `addrs` for members that share one; port mapping switched on in the router.
-- **A relay close to home.** A lighthouse on the home network, or members
-  relaying for each other, keeps relayed traffic fast and off a small
-  server's quota.
-- **Probing many ports** to guess the mapping of a difficult NAT. It means
-  working inside the connection logic of the transport and still fails when
-  both sides are difficult; probably not worth it.
 
 ## License
 

@@ -664,6 +664,12 @@ impl Peers {
         self.refresh().await;
     }
 
+    /// Every configured member.
+    #[must_use]
+    pub fn member_identities(&self) -> Vec<NodeIdentity> {
+        self.peers.iter().map(|p| p.identity).collect()
+    }
+
     /// The builds `publisher` currently publishes that this member accepts.
     #[must_use]
     pub fn accepted_from(&self, publisher: &NodeIdentity) -> Vec<ManifestEntry> {

@@ -7,7 +7,7 @@
 //! always: this only ever speeds things up.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -16,7 +16,12 @@ use compadrix_core::{NodeIdentity, StorePath};
 use compadrix_store::Store;
 use tracing::{debug, info, warn};
 
-use crate::{activity::Activity, peers::Peers, power::Replicate, publisher::name_matches};
+use crate::{
+    activity::Activity,
+    peers::Peers,
+    power::Replicate,
+    publisher::{compare_versions, name_matches, package_name, version_of},
+};
 
 #[derive(Debug, Clone)]
 pub struct ReplicateSettings {
@@ -49,7 +54,13 @@ pub struct Replicator<S> {
     running: tokio::sync::Mutex<()>,
     /// Members whose announcement arrived while a run was in progress.
     pending: Mutex<HashSet<NodeIdentity>>,
+    /// The names of the builds this machine publishes itself.
+    own: OwnBuilds,
 }
+
+/// Lists the names of the builds this machine publishes, such as
+/// `myapp-1.7`.
+pub type OwnBuilds = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 impl<S> std::fmt::Debug for Replicator<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,8 +76,10 @@ impl<S: Store> Replicator<S> {
         peers: Arc<Peers>,
         activity: Activity,
         settings: ReplicateSettings,
+        own: OwnBuilds,
     ) -> Self {
         Self {
+            own,
             store,
             peers,
             activity,
@@ -187,26 +200,77 @@ impl<S: Store> Replicator<S> {
         }
     }
 
+    /// `from` announced a change: bring the copies in line with what the
+    /// members offer now.
     async fn copy_from(&self, from: NodeIdentity) {
-        let name = self.peers.name_of(&from);
         self.peers.refresh_after_word_from(&from).await;
-        let wanted: Vec<StorePath> = self
+        // The latest build of each package from every member whose builds
+        // are accepted. Older ones are fetched only when something asks.
+        let offers: Vec<(NodeIdentity, Vec<StorePath>)> = self
             .peers
-            .accepted_from(&from)
+            .member_identities()
             .into_iter()
-            // Only the newest build of each package; older ones are still
-            // fetched when something asks for them.
-            .filter(|e| e.latest)
-            .map(|e| e.path)
-            .filter(|p| {
-                self.settings.only.is_empty() || name_matches(p.name(), &self.settings.only)
+            .map(|member| {
+                let latest = self
+                    .peers
+                    .accepted_from(&member)
+                    .into_iter()
+                    .filter(|e| e.latest)
+                    .map(|e| e.path)
+                    .filter(|p| {
+                        self.settings.only.is_empty() || name_matches(p.name(), &self.settings.only)
+                    })
+                    .collect();
+                (member, latest)
             })
             .collect();
 
-        // Drop copies of builds the member no longer publishes.
-        self.forget_withdrawn(&from, &wanted).await;
+        // Of one package, only the highest version on offer is copied: a
+        // member still on an old version does not fill the others with it.
+        // What this machine publishes itself counts too.
+        let own = (self.own)();
+        let mut highest: HashMap<String, String> = HashMap::new();
+        let names = offers
+            .iter()
+            .flat_map(|(_, paths)| paths.iter().map(|p| p.name().to_owned()))
+            .chain(own);
+        for name in names {
+            let version = version_of(&name).to_owned();
+            highest
+                .entry(package_name(&name).to_owned())
+                .and_modify(|best: &mut String| {
+                    if compare_versions(&version, best).is_gt() {
+                        best.clone_from(&version);
+                    }
+                })
+                .or_insert(version);
+        }
+        for (member, latest) in offers {
+            let (wanted, older): (Vec<StorePath>, Vec<StorePath>) =
+                latest.into_iter().partition(|p| {
+                    highest
+                        .get(package_name(p.name()))
+                        .is_none_or(|best| compare_versions(version_of(p.name()), best).is_eq())
+                });
+            for path in &older {
+                debug!(
+                    build = %path.name(),
+                    from = %self.peers.name_of(&member),
+                    "not copying: a newer version of the package is on offer"
+                );
+            }
+            self.sync_member(member, &wanted).await;
+        }
+    }
 
-        let present: HashSet<StorePath> = match self.store.valid_paths(&wanted).await {
+    /// Hold exactly `wanted` as copies of `member`'s builds.
+    async fn sync_member(&self, from: NodeIdentity, wanted: &[StorePath]) {
+        let name = self.peers.name_of(&from);
+        // Drop copies of builds that are no longer wanted: withdrawn,
+        // superseded, or older than what another member offers.
+        self.forget_withdrawn(&from, wanted).await;
+
+        let present: HashSet<StorePath> = match self.store.valid_paths(wanted).await {
             Ok(valid) => valid.into_iter().collect(),
             Err(e) => {
                 warn!(error = %e, "could not ask Nix which paths are in the store; not copying");
@@ -214,7 +278,7 @@ impl<S: Store> Replicator<S> {
             }
         };
         let pins = self.roots_dir().join(from.to_string());
-        for path in &wanted {
+        for path in wanted {
             let held = present.contains(path);
             // Already here and pinned: nothing to do. Already here without
             // a pin (it was the latest before, then not, and is again; or

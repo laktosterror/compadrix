@@ -185,6 +185,16 @@ newer build arrives the copy of the older one is unpinned, as are copies of
 builds the publisher withdraws; Nix removes them at its next garbage
 collection. Older builds stay published and are fetched on demand.
 
+Across members, only the highest version of a package is copied. If one
+member still publishes `myapp-1.3` while another publishes `myapp-1.7`, the
+others copy 1.7 and not 1.3, and a member that publishes 1.7 itself does
+not copy 1.3 either. A copy of 1.3 made earlier is unpinned once 1.7 is on
+offer. Versions are compared the way Nix does. Two builds with the same
+version from different members are both copied, since nothing says which is
+newer. "Highest" is about the version in the name, not about which was
+built last: a machine that keeps rebuilding an old version does not push it
+to the others.
+
 When a rebuild needs a build that is already held as a copy, Nix finds it
 in the store and asks nobody, so nothing shows that the copy saved a
 download or a build. The daemon therefore looks at what keeps each copy

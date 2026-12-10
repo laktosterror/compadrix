@@ -500,3 +500,92 @@ async fn no_copies_when_replication_is_off() {
     pub_task.await.unwrap().unwrap();
     cli_task.await.unwrap().unwrap();
 }
+
+const OLD: &str = "/nix/store/1v3n8kdfxhrgn0rfy5g7rda17702pj4a-myapp-1.3";
+const NEW: &str = "/nix/store/1v7n8kdfxhrgn0rfy5g7rda17702pj4a-myapp-1.7";
+
+/// A member still on an old version of a package does not fill the others
+/// with it: only the highest version on offer is copied. The old build can
+/// still be fetched when something asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_version_is_not_copied_when_a_newer_one_is_on_offer() {
+    let dirs = [
+        TempDir::new("ver-old"),
+        TempDir::new("ver-desk"),
+        TempDir::new("ver-laptop"),
+    ];
+    let ids: Vec<NodeIdentity> = dirs.iter().map(|d| identity(&d.0)).collect();
+    let quic = [free_udp(), free_udp(), free_udp()];
+    let http = [free_tcp(), free_tcp(), free_tcp()];
+    let members = serde_json::json!({
+        "oldpc":  { "key": ids[0].to_string(), "accept": ["myapp"], "addrs": [quic[0]] },
+        "desk":   { "key": ids[1].to_string(), "accept": ["myapp"], "addrs": [quic[1]] },
+        "laptop": { "key": ids[2].to_string(), "addrs": [quic[2]] },
+    });
+    let config = |i: usize| {
+        Config::from_json(
+            &serde_json::json!({
+                "mode": "member", "state_dir": dirs[i].0, "listen": http[i], "bind": quic[i],
+                "members": members, "publish": ["myapp"], "mdns": false,
+                "upstream_caches": [], "replicate": "always",
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let stores: Vec<Arc<MemoryStore>> = (0..3).map(|_| Arc::new(MemoryStore::new())).collect();
+    stores[0].insert(info(OLD, &[], &[]), b"old".to_vec());
+    stores[1].insert(info(NEW, &[], &[]), b"new".to_vec());
+    let hooks = [config(0).hook_socket(), config(1).hook_socket()];
+
+    let cancel = CancellationToken::new();
+    let tasks: Vec<_> = (0..3)
+        .map(|i| tokio::spawn(run(config(i), stores[i].clone(), cancel.clone())))
+        .collect();
+    for addr in http {
+        wait_for(addr).await;
+    }
+    let (old, new): (StorePath, StorePath) = (OLD.parse().unwrap(), NEW.parse().unwrap());
+    let copied = |i: usize, path: &StorePath| stores[i].replicated().contains(path);
+
+    // The desk publishes 1.7; the others take a copy.
+    assert_eq!(hook(&hooks[1], &[NEW], false).await.published, 1);
+    for _ in 0..100 {
+        if copied(0, &new) && copied(2, &new) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(copied(0, &new) && copied(2, &new), "1.7 is copied");
+
+    // The old machine publishes 1.3. Nobody copies it: the laptop sees 1.7
+    // on offer, and the desk publishes 1.7 itself.
+    assert_eq!(hook(&hooks[0], &[OLD], false).await.published, 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !copied(2, &old),
+        "the laptop must not copy the older version"
+    );
+    assert!(
+        !copied(1, &old),
+        "nor the member that publishes the newer one"
+    );
+
+    // It is still there for whoever asks for exactly that build.
+    let mut found = 0;
+    for _ in 0..50 {
+        found = http_get(http[2], &format!("/{}.narinfo", old.hash()))
+            .await
+            .0;
+        if found == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(found, 200);
+
+    cancel.cancel();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+}

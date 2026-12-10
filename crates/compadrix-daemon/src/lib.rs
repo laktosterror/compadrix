@@ -334,6 +334,17 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
             power_supplies: config.power_supplies.clone(),
             state_dir: config.state_dir.clone(),
         },
+        {
+            // The names of this machine's own published builds.
+            let published = published.clone();
+            Arc::new(move || {
+                published()
+                    .iter()
+                    .filter_map(|root| root.path.parse::<compadrix_core::StorePath>().ok())
+                    .map(|path| path.name().to_owned())
+                    .collect()
+            })
+        },
     ));
     let copies: substituter::CopiesFn = {
         let replicator = replicator.clone();

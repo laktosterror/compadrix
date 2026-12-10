@@ -80,6 +80,69 @@ pub fn package_name(name: &str) -> &str {
         .map_or(name, |i| &name[..i])
 }
 
+/// The version in a store path name: what follows the package name.
+/// Empty when the name carries none.
+#[must_use]
+pub fn version_of(name: &str) -> &str {
+    name.get(package_name(name).len() + 1..).unwrap_or("")
+}
+
+/// Order two versions the way Nix does (`builtins.compareVersions`):
+/// component by component, numbers by value, `pre` before anything, and a
+/// number after a word.
+#[must_use]
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn components(v: &str) -> Vec<&str> {
+        let bytes = v.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'.' || bytes[i] == b'-' {
+                i += 1;
+                continue;
+            }
+            let digits = bytes[i].is_ascii_digit();
+            let start = i;
+            while i < bytes.len()
+                && bytes[i] != b'.'
+                && bytes[i] != b'-'
+                && bytes[i].is_ascii_digit() == digits
+            {
+                i += 1;
+            }
+            out.push(&v[start..i]);
+        }
+        out
+    }
+    fn number(c: &str) -> Option<u128> {
+        (!c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| c.parse().unwrap_or(u128::MAX))
+    }
+    let (a, b) = (components(a), components(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(""),
+            b.get(i).copied().unwrap_or(""),
+        );
+        let order = match (number(x), number(y)) {
+            _ if x == y => Ordering::Equal,
+            (Some(x), Some(y)) => x.cmp(&y),
+            (None, Some(_)) if x.is_empty() => Ordering::Less,
+            (Some(_), None) if y.is_empty() => Ordering::Greater,
+            _ if x == "pre" => Ordering::Less,
+            _ if y == "pre" => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            _ => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
 #[must_use]
 pub fn name_matches(name: &str, patterns: &[String]) -> bool {
     matching_pattern(name, patterns).is_some()
@@ -866,6 +929,28 @@ mod tests {
             ["crate-serde-1.0.tar.gz", "myapp-1.0.0", "myapp-deps-1"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn versions_compare_like_nix() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(version_of("myapp-1.7"), "1.7");
+        assert_eq!(version_of("myapp-tools-0.1.0"), "0.1.0");
+        assert_eq!(version_of("myapp"), "");
+        for (a, b, want) in [
+            ("1.7", "1.3", Greater),
+            ("1.10", "1.9", Greater),
+            ("1.0", "1.0", Equal),
+            ("2.3", "2.3.1", Less),
+            ("2.3pre1", "2.3", Less),
+            ("2.3a", "2.3", Greater),
+            ("2.3pre1", "2.3a", Less),
+            ("2026-01-02", "2025-12-31", Greater),
+            ("", "0.1", Less),
+        ] {
+            assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
+            assert_eq!(compare_versions(b, a), want.reverse(), "{b} vs {a}");
+        }
     }
 
     #[test]
