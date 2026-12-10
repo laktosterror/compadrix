@@ -46,6 +46,7 @@
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Needs KVM to run in reasonable time.
           vm = import ./nix/vm-test.nix { inherit self pkgs; };
+          vm-mdns = import ./nix/vm-test-mdns.nix { inherit self pkgs; };
         }
       );
 

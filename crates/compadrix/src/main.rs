@@ -300,8 +300,7 @@ fn status(addr: SocketAddr, json: bool) -> Result<()> {
 /// away without a clean close (a laptop sleeping, a member exiting when idle
 /// on battery, a network change) otherwise leaves a warning that reads like
 /// a fault, "actor errored Stream terminated".
-const DEFAULT_LOG_FILTER: &str =
-    "info,iroh_relay::server::http_server=off,iroh_relay::server::client=error";
+const DEFAULT_LOG_FILTER: &str = "info,swarm_discovery=warn,iroh_relay::server::http_server=off,iroh_relay::server::client=error";
 
 /// Log to stderr. `COMPADRIX_LOG` takes a filter such as `debug` or
 /// `compadrix_daemon=debug,iroh=info`.

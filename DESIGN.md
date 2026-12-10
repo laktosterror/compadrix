@@ -298,12 +298,18 @@ Members of different protocol versions do not talk to each other.
   re-sharing after the publisher is switched off, idle exit and wake-up,
   restarts, first-time setup, and hosts with a restricted `allowed-users`.
   The lighthouse runs without TLS in that test.
+- A second VM test with three members and no lighthouse or configured
+  addresses: they find each other with mDNS and a build is copied over a
+  direct connection. A member whose firewall is shut is seen by the others
+  but reaches nobody.
 
 ## Not built or not tested
 
 - Content-addressed derivations, which would remove the need to trust a
   publisher for the paths it builds.
 - The nix-darwin module and the macOS build have never been run.
-- mDNS on a real network, and hole punching through real NAT.
+- mDNS on a real network, and hole punching through real NAT. mDNS uses only
+  the interface the multicast route points at, so a machine whose default
+  route is a VPN does not find members on its local network.
 - ACME-issued certificates; lighthouse TLS is tested with a self-signed one.
 - The udev rule that starts a member when power is connected.

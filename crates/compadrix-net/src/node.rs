@@ -167,14 +167,16 @@ impl Node {
             match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(own_id) {
                 Ok(lookup) => {
                     builder = builder.address_lookup(lookup.clone());
-                    mdns = Some(lookup);
+                    // Subscribed before binding: members that answer
+                    // while the endpoint starts are reported only once.
+                    mdns = Some(lookup.subscribe().await);
                 }
                 Err(e) => warn!(error = %e, "local network discovery (mDNS) is unavailable"),
             }
         }
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
-        if let Some(lookup) = mdns {
-            tokio::spawn(report_local_discoveries(lookup, config.trusted.clone()));
+        if let Some(events) = mdns {
+            tokio::spawn(report_local_discoveries(events, config.trusted.clone()));
         }
         debug!(identity = %config.secret.identity(), sockets = ?endpoint.bound_sockets(), "endpoint bound");
 
@@ -444,10 +446,9 @@ async fn report_path_changes(conn: PeerConn, name: String) {
 
 /// Say which members are found on the local network, and when they go.
 async fn report_local_discoveries(
-    lookup: iroh_mdns_address_lookup::MdnsAddressLookup,
+    mut events: impl futures_core::Stream<Item = iroh_mdns_address_lookup::DiscoveryEvent> + Unpin,
     trusted: HashMap<NodeIdentity, String>,
 ) {
-    use futures_core::Stream as _;
     use iroh_mdns_address_lookup::DiscoveryEvent;
     let name_of = |id: &EndpointId| {
         trusted
@@ -457,7 +458,6 @@ async fn report_local_discoveries(
     };
     // What was last reported per member, to stay quiet about repeats.
     let mut seen: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
-    let mut events = lookup.subscribe().await;
     while let Some(event) =
         std::future::poll_fn(|cx| std::pin::Pin::new(&mut events).poll_next(cx)).await
     {
