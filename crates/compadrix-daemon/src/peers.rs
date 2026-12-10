@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -74,6 +77,8 @@ impl Default for PeerSettings {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MemberStatus {
     pub name: String,
+    /// Its configured `cpx1…` identity.
+    pub identity: String,
     pub connected: bool,
     /// `direct` or `relay`, while connected.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +111,9 @@ pub struct MemberStatus {
 pub struct LighthouseStatus {
     pub name: String,
     pub url: String,
+    /// The identity pinned for it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Whether this member holds a live connection to the lighthouse.
     pub connected: bool,
     /// Whether it is this member's home relay, the one kept connected.
@@ -134,6 +142,9 @@ pub struct Status {
     /// Seconds since the members were last asked what they offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refreshed_secs_ago: Option<u64>,
+    /// The members are being asked right now; the rest is the last snapshot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refreshing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +230,8 @@ pub struct Peers {
     state: Mutex<State>,
     index: RwLock<Arc<Index>>,
     known: RwLock<Arc<KnownMap>>,
+    last_status: RwLock<Option<Status>>,
+    refresh_queued: AtomicBool,
 }
 
 fn known_file(dir: &std::path::Path, publisher: &NodeIdentity) -> PathBuf {
@@ -272,6 +285,8 @@ impl Peers {
             }),
             index: RwLock::default(),
             known: RwLock::default(),
+            last_status: RwLock::default(),
+            refresh_queued: AtomicBool::new(false),
         };
         this.load_known();
         this
@@ -726,11 +741,59 @@ impl Peers {
             .map_or_else(|| url.to_owned(), |l| l.name.clone())
     }
 
+    /// The current state, after asking the members again if the last
+    /// answers are old. Can take seconds when members are unreachable.
     pub async fn status(&self) -> Status {
         self.refresh().await;
+        let state = self.state.lock().await;
+        let status = self.build_status(&state);
+        self.remember(&status);
+        status
+    }
+
+    /// The state as far as it is known right now, without waiting for
+    /// anything. While the members are being asked, this is the last
+    /// snapshot, marked as refreshing.
+    #[must_use]
+    pub fn status_now(&self) -> Status {
+        if let Ok(state) = self.state.try_lock() {
+            let status = self.build_status(&state);
+            self.remember(&status);
+            return status;
+        }
+        let last = self.last_status.read().ok().and_then(|s| s.clone());
+        let mut status = last.unwrap_or_else(|| Status {
+            members: Vec::new(),
+            lighthouses: Vec::new(),
+            refreshed_secs_ago: None,
+            refreshing: true,
+        });
+        status.refreshing = true;
+        status
+    }
+
+    /// Ask the members again in the background if the answers are old.
+    /// Returns at once; at most one such refresh runs at a time.
+    pub fn refresh_in_background(self: &Arc<Self>) {
+        if self.refresh_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.refresh().await;
+            this.refresh_queued.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn remember(&self, status: &Status) {
+        if let Ok(mut slot) = self.last_status.write() {
+            *slot = Some(status.clone());
+        }
+    }
+
+    fn build_status(&self, state: &State) -> Status {
         let index = self.index();
         let known = self.known();
-        let state = self.state.lock().await;
         let now = Instant::now();
         let secs = |d: Duration| d.as_secs();
         Status {
@@ -747,6 +810,7 @@ impl Peers {
                         .flatten();
                     MemberStatus {
                         name: spec.name.clone(),
+                        identity: spec.identity.to_string(),
                         connected: conn.is_some(),
                         path: path
                             .as_ref()
@@ -785,6 +849,7 @@ impl Peers {
                         reason: note.clone(),
                         name: l.name.clone(),
                         url: l.url.clone(),
+                        key: l.key.map(|k| k.to_string()),
                         connected: relay.connected,
                         home_relay: relay.home,
                         relay_error: relay.last_error,
@@ -800,6 +865,7 @@ impl Peers {
                 })
                 .collect(),
             refreshed_secs_ago: state.refreshed.map(|t| secs(now.duration_since(t))),
+            refreshing: false,
         }
     }
 

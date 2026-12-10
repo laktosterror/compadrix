@@ -21,7 +21,7 @@ use iroh::{
 };
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt as _, BufReader};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{Handler, NarReader, NetError, crypto_provider, frame, handshake, rpc};
 
@@ -160,11 +160,22 @@ impl Node {
         if let Some(addr) = config.bind {
             builder = builder.bind_addr(addr).map_err(|e| bind_err(&e))?;
         }
+        // Built here, not by the endpoint, so discoveries can be reported.
+        let mut mdns = None;
         if config.mdns {
-            builder =
-                builder.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
+            let own_id = SecretKey::from_bytes(&config.secret.ed25519_seed()).public();
+            match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(own_id) {
+                Ok(lookup) => {
+                    builder = builder.address_lookup(lookup.clone());
+                    mdns = Some(lookup);
+                }
+                Err(e) => warn!(error = %e, "local network discovery (mDNS) is unavailable"),
+            }
         }
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
+        if let Some(lookup) = mdns {
+            tokio::spawn(report_local_discoveries(lookup, config.trusted.clone()));
+        }
         debug!(identity = %config.secret.identity(), sockets = ?endpoint.bound_sockets(), "endpoint bound");
 
         Ok(Self {
@@ -283,16 +294,28 @@ impl Node {
             }
         }
 
+        let name = self.trusted.get(peer).cloned().unwrap_or_default();
+        debug!(
+            member = %name,
+            known_addresses = addrs.len(),
+            lighthouses = if use_relay { self.dial_relays().len() } else { 0 },
+            "connecting"
+        );
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
             .await
             .map_err(|_| NetError::Timeout("connect"))?
             .map_err(|e| NetError::Connect(e.to_string()))?;
 
         match handshake::dial(&conn, &self.secret, &self.trusted).await {
-            Ok(auth) if auth.identity == *peer => Ok(PeerConn {
-                conn,
-                identity: auth.identity,
-            }),
+            Ok(auth) if auth.identity == *peer => {
+                let conn = PeerConn {
+                    conn,
+                    identity: auth.identity,
+                };
+                info!(member = %name, path = %describe_path(conn.path().as_ref()), "connected");
+                tokio::spawn(report_path_changes(conn.clone(), name));
+                Ok(conn)
+            }
             Ok(_) => {
                 conn.close(1u32.into(), b"wrong identity");
                 Err(NetError::Handshake(
@@ -322,7 +345,7 @@ impl Node {
                 match handshake::accept(&conn, &secret, &trusted).await {
                     Ok(peer) => {
                         let name = trusted.get(&peer.identity).cloned().unwrap_or_default();
-                        debug!(peer = %name, "peer connected");
+                        info!(member = %name, "member connected to this one");
                         rpc::serve_connection(conn, peer.identity, handler).await;
                     }
                     // Anyone can reach the socket; strangers are routine.
@@ -382,6 +405,92 @@ impl Node {
 
     pub async fn close(&self) {
         self.endpoint.close().await;
+    }
+}
+
+/// How a connection currently reaches the other side, for log lines.
+fn describe_path(path: Option<&PathInfo>) -> String {
+    match path {
+        Some(p) if p.direct => format!("direct {}", p.addr),
+        Some(p) => format!("via relay {}", p.addr),
+        None => "not established yet".to_owned(),
+    }
+}
+
+/// Say when a connection changes between the relay and a direct path. A
+/// connection through a lighthouse usually becomes direct within seconds;
+/// if it never does, something blocks UDP between the two members.
+async fn report_path_changes(conn: PeerConn, name: String) {
+    let mut last = conn.path().map(|p| p.direct);
+    let mut checks = 0u32;
+    while conn.is_alive() {
+        // Often at first, when the path is still settling, then rarely.
+        let wait = if checks < 12 { 5 } else { 60 };
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        checks += 1;
+        let now = conn.path();
+        let direct = now.as_ref().map(|p| p.direct);
+        if direct != last && direct.is_some() {
+            info!(member = %name, path = %describe_path(now.as_ref()), "connection path changed");
+            last = direct;
+        }
+        if checks == 12 && last == Some(false) {
+            info!(member = %name,
+                "still connected through the relay after a minute: no direct path (UDP may be blocked on one side)");
+        }
+    }
+    debug!(member = %name, "connection closed");
+}
+
+/// Say which members are found on the local network, and when they go.
+async fn report_local_discoveries(
+    lookup: iroh_mdns_address_lookup::MdnsAddressLookup,
+    trusted: HashMap<NodeIdentity, String>,
+) {
+    use futures_core::Stream as _;
+    use iroh_mdns_address_lookup::DiscoveryEvent;
+    let name_of = |id: &EndpointId| {
+        trusted
+            .iter()
+            .find(|(identity, _)| identity.ed25519 == *id.as_bytes())
+            .map(|(_, name)| name.clone())
+    };
+    // What was last reported per member, to stay quiet about repeats.
+    let mut seen: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
+    let mut events = lookup.subscribe().await;
+    while let Some(event) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut events).poll_next(cx)).await
+    {
+        match event {
+            DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                let id = endpoint_info.endpoint_id;
+                let mut addrs: Vec<SocketAddr> = endpoint_info
+                    .to_endpoint_addr()
+                    .ip_addrs()
+                    .copied()
+                    .collect();
+                addrs.sort();
+                match name_of(&id) {
+                    Some(name) => {
+                        if seen.get(&id) != Some(&addrs) {
+                            info!(member = %name, addresses = ?addrs, "found a member on the local network (mDNS)");
+                            seen.insert(id, addrs);
+                        }
+                    }
+                    None => debug!(
+                        "mDNS saw a compadrix node that is not one of the configured members"
+                    ),
+                }
+            }
+            DiscoveryEvent::Expired { endpoint_id } => {
+                if seen.remove(&endpoint_id).is_some()
+                    && let Some(name) = name_of(&endpoint_id)
+                {
+                    info!(member = %name, "member is no longer seen on the local network (mDNS)");
+                }
+            }
+            _ => {}
+        }
     }
 }
 

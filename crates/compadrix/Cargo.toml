@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 serde_json.workspace = true
 compadrix-store.workspace = true
 tokio-util.workspace = true
+rustix = { version = "1.1.6", features = ["termios"] }
 
 [[bin]]
 name = "compadrix"

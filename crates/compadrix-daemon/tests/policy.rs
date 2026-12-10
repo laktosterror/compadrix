@@ -59,7 +59,7 @@ impl Handler for Versioned {
             have: vec![hash(A), hash(B), hash(C)],
         }]
     }
-    async fn nar(&self, _hash: StoreHash) -> Option<(u64, NarReader)> {
+    async fn nar(&self, _hash: StoreHash, _from: NodeIdentity) -> Option<(u64, NarReader)> {
         Some((4, Box::pin(Cursor::new(b"data".to_vec()))))
     }
 

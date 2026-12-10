@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -514,6 +514,7 @@ dependencies = [
  "compadrix-crypto",
  "compadrix-daemon",
  "compadrix-store",
+ "rustix",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -523,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-core"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "data-encoding",
  "postcard",
@@ -533,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-crypto"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",
@@ -552,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-daemon"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -578,11 +579,12 @@ dependencies = [
 
 [[package]]
 name = "compadrix-net"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "async-compression",
  "compadrix-core",
  "compadrix-crypto",
+ "futures-core",
  "iroh",
  "iroh-mdns-address-lookup",
  "postcard",
@@ -595,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-store"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",

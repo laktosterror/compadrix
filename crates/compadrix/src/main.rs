@@ -98,6 +98,10 @@ enum Command {
         /// Print the daemon's JSON instead, for scripts.
         #[arg(long)]
         json: bool,
+        /// Keep the status on screen and up to date until `q` or Ctrl-C,
+        /// instead of printing it once.
+        #[arg(long, conflicts_with = "json")]
+        live: bool,
     },
 }
 
@@ -161,12 +165,20 @@ fn hook_reply(socket: Option<PathBuf>, op: &str, targets: &[String]) -> Result<H
     Ok(reply)
 }
 
-fn status(addr: SocketAddr, json: bool) -> Result<()> {
+/// Ask the daemon for its status. `live` asks for what it knows right now
+/// without waiting; otherwise it first asks the other members again, which
+/// can take seconds.
+fn fetch_status(addr: SocketAddr, live: bool) -> Result<serde_json::Value> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .with_context(|| format!("is the daemon running? cannot reach {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(if live { 5 } else { 30 })))?;
+    let path = if live {
+        "/compadrix/status?live"
+    } else {
+        "/compadrix/status"
+    };
     stream.write_all(
-        b"GET /compadrix/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
     )?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw)?;
@@ -179,7 +191,82 @@ fn status(addr: SocketAddr, json: bool) -> Result<()> {
             head.lines().next().unwrap_or_default()
         );
     }
-    let value: serde_json::Value = serde_json::from_str(body.trim())?;
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+/// Puts the terminal back the way it was, however the live view ends.
+struct LiveTerminal {
+    original: rustix::termios::Termios,
+}
+
+impl LiveTerminal {
+    /// Switch to the alternate screen and read keys one at a time, without
+    /// echo, giving up after a second so the view can redraw.
+    fn enter() -> Result<Self> {
+        use rustix::termios::{
+            LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr,
+        };
+        let stdin = std::io::stdin();
+        let original = tcgetattr(&stdin).context("reading terminal settings")?;
+        let mut live = original.clone();
+        // Ctrl-C arrives as a key, so the terminal can be restored first.
+        live.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
+        live.special_codes[SpecialCodeIndex::VMIN] = 0;
+        live.special_codes[SpecialCodeIndex::VTIME] = 10; // tenths of a second
+        tcsetattr(&stdin, OptionalActions::Now, &live).context("changing terminal settings")?;
+        print!("\x1b[?1049h\x1b[?25l");
+        Ok(Self { original })
+    }
+}
+
+impl Drop for LiveTerminal {
+    fn drop(&mut self) {
+        let _ = rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
+        print!("\x1b[?25h\x1b[?1049l");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Show the status and keep it up to date until `q` or Ctrl-C.
+fn live_status(addr: SocketAddr) -> Result<()> {
+    let color = std::env::var_os("NO_COLOR").is_none();
+    let style = status::Style::new(color);
+    let _terminal = LiveTerminal::enter()?;
+    let mut stdout = std::io::stdout();
+    let mut key = [0u8; 16];
+    loop {
+        let body = match fetch_status(addr, true) {
+            Ok(value) => status::render_live(&value, style).0,
+            Err(e) => format!(
+                "compadrix is not answering on {addr}: {e:#}\n\
+                 (a member that is idle on battery exits; asking again starts it)\n"
+            ),
+        };
+        // One write per frame, clearing what the last frame left behind.
+        let mut frame = String::from("\x1b[H");
+        for line in body.lines() {
+            frame.push_str(line);
+            frame.push_str("\x1b[K\r\n");
+        }
+        frame.push_str("\x1b[K\r\n\x1b[2mlive · q or Ctrl-C to quit\x1b[0m\x1b[K\x1b[J");
+        stdout.write_all(frame.as_bytes())?;
+        stdout.flush()?;
+
+        // Returns after a second without a key: time for the next frame.
+        let read = std::io::stdin().lock().read(&mut key)?;
+        if key[..read].iter().any(|k| matches!(k, b'q' | b'Q' | 0x03)) {
+            return Ok(());
+        }
+    }
+}
+
+fn status(addr: SocketAddr, json: bool) -> Result<()> {
+    let value = fetch_status(addr, false)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
@@ -221,19 +308,78 @@ const DEFAULT_LOG_FILTER: &str =
 fn init_logging() {
     use std::io::IsTerminal as _;
 
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+
     let filter = tracing_subscriber::EnvFilter::try_from_env("COMPADRIX_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let output = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         // Module paths say little to an operator.
         .with_target(false)
         .with_ansi(std::io::stderr().is_terminal());
     // The journal adds its own timestamps.
-    if std::env::var_os("JOURNAL_STREAM").is_some() {
-        builder.without_time().init();
+    let output = if std::env::var_os("JOURNAL_STREAM").is_some() {
+        output.without_time().boxed()
     } else {
-        builder.init();
+        output.boxed()
+    };
+    tracing_subscriber::registry()
+        .with(output.with_filter(filter))
+        // Independent of the filter above: `compadrix status --live` shows
+        // the recent events whatever the journal is set to print.
+        .with(RecentEvents)
+        .init();
+}
+
+/// Remembers compadrix's own informational log lines for the live status.
+struct RecentEvents;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecentEvents {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let meta = event.metadata();
+        let level = match *meta.level() {
+            tracing::Level::ERROR => "error",
+            tracing::Level::WARN => "warn",
+            tracing::Level::INFO => "info",
+            _ => return,
+        };
+        if !meta.target().starts_with("compadrix") {
+            return;
+        }
+        let mut line = EventLine::default();
+        event.record(&mut line);
+        compadrix_daemon::events::record(level, format!("{}{}", line.message, line.fields));
+    }
+}
+
+/// An event as one line: its message, then its fields as `name=value`.
+#[derive(Default)]
+struct EventLine {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for EventLine {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            let _ = write!(self.message, "{value:?}");
+        } else {
+            let _ = write!(self.fields, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            let _ = write!(self.fields, " {}={value}", field.name());
+        }
     }
 }
 
@@ -314,7 +460,19 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::Status { addr, json } => status(addr, json),
+        Command::Status { addr, json, live } => {
+            use std::io::IsTerminal as _;
+            if !live {
+                return status(addr, json);
+            }
+            if json {
+                bail!("--live shows a view that keeps updating; it cannot be combined with --json");
+            }
+            if !(std::io::stdout().is_terminal() && std::io::stdin().is_terminal()) {
+                bail!("--live needs a terminal");
+            }
+            live_status(addr)
+        }
     }
 }
 

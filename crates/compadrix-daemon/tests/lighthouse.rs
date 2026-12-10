@@ -60,7 +60,7 @@ impl Handler for EmptyPublisher {
             have: vec![],
         }]
     }
-    async fn nar(&self, _hash: StoreHash) -> Option<(u64, NarReader)> {
+    async fn nar(&self, _hash: StoreHash, _from: NodeIdentity) -> Option<(u64, NarReader)> {
         Some((0, Box::pin(Cursor::new(Vec::new()))))
     }
 

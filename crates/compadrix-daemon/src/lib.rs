@@ -2,8 +2,10 @@
 
 pub mod activity;
 pub mod config;
+pub mod events;
 pub mod lighthouse;
 pub mod meter;
+pub mod monitor;
 pub mod peers;
 pub mod power;
 pub mod publisher;
@@ -333,6 +335,19 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
             state_dir: config.state_dir.clone(),
         },
     ));
+    tasks.spawn(
+        monitor::Monitor {
+            node: node.clone(),
+            lighthouses: config
+                .lighthouses
+                .iter()
+                .map(|(name, l)| (name.clone(), l.url.clone()))
+                .collect(),
+            power_supplies: config.power_supplies.clone(),
+            stay_awake: config.stay_awake,
+        }
+        .run(),
+    );
     let sharing = Arc::new(Sharing::new(
         publisher,
         peers.clone(),

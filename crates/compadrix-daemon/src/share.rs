@@ -91,6 +91,7 @@ impl<S: Store> Sharing<S> {
 
 impl<S: Store> Handler for Sharing<S> {
     async fn notified(&self, from: NodeIdentity) {
+        info!(member = %self.peers.name_of(&from), "member announced that its published builds changed");
         // A copy fetched here makes the held paths change: forget the cache.
         if let Ok(mut have) = self.have.lock() {
             have.clear();
@@ -126,12 +127,13 @@ impl<S: Store> Handler for Sharing<S> {
         out
     }
 
-    async fn nar(&self, hash: StoreHash) -> Option<(u64, NarReader)> {
+    async fn nar(&self, hash: StoreHash, from: NodeIdentity) -> Option<(u64, NarReader)> {
         let guard = self.activity.guard();
+        let to = self.peers.name_of(&from);
         if let Some(publisher) = &self.publisher
             && let Some((size, reader)) = publisher.open(hash).await
         {
-            info!(path = %publisher.name_of(hash).unwrap_or_default(), "sharing a published build with a peer");
+            info!(build = %publisher.name_of(hash).unwrap_or_default(), %to, bytes = size, "sending a build this member published");
             return Some((size, Box::pin(Guarded::new(reader, guard))));
         }
         // Only ever serve what a trusted publisher's manifest lists.
@@ -143,12 +145,12 @@ impl<S: Store> Handler for Sharing<S> {
             .await
             .ok()?;
         if valid.is_empty() {
-            debug!(path = %entry.path, "a peer asked for a path that is no longer in the store");
+            debug!(build = %entry.path.name(), member = %to, "asked for a build that is no longer in the store");
             return None;
         }
         match self.store.dump(&entry.path).await {
             Ok(reader) => {
-                info!(path = %entry.path.name(), "sharing a fetched build with a peer");
+                info!(build = %entry.path.name(), %to, bytes = entry.nar_size, "sending a build this member holds a copy of");
                 Some((entry.nar_size, Box::pin(Guarded::new(reader, guard))))
             }
             Err(e) => {

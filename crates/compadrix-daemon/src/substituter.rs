@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -13,7 +13,7 @@ use axum::{
 use compadrix_core::{StoreHash, StorePath, narinfo};
 use compadrix_crypto::NixKey;
 use tokio_util::io::ReaderStream;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     activity::{Activity, Guarded},
@@ -107,9 +107,18 @@ fn published_by_name(roots: &[Root], names: &[String]) -> BTreeMap<String, usize
     counts
 }
 
-async fn status(State(app): State<Arc<App>>) -> Response {
+/// `?live` answers at once with what is known and refreshes in the
+/// background, for a view that polls. Without it the answer waits until the
+/// members have been asked, for scripts that want the current truth.
+async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Response {
     let _guard = app.activity.guard();
-    let status = app.peers.status().await;
+    let live = query.is_some_and(|q| q.split('&').any(|p| p == "live" || p.starts_with("live=")));
+    let status = if live {
+        app.peers.refresh_in_background();
+        app.peers.status_now()
+    } else {
+        app.peers.status().await
+    };
     let roots = (app.published)();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -134,6 +143,8 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "members": status.members,
         "lighthouses": status.lighthouses,
         "refreshed_secs_ago": status.refreshed_secs_ago,
+        "refreshing": status.refreshing,
+        "recent": crate::events::recent(),
     }))
     .into_response()
 }
@@ -151,12 +162,14 @@ async fn narinfo_handler(State(app): State<Arc<App>>, Path(file): Path<String>) 
         return not_found();
     };
     let Some(entry) = app.peers.lookup(hash).await else {
+        // The common case: Nix asks every cache about every path it lacks.
+        debug!(%hash, "Nix asked for a path no member offers");
         return not_found();
     };
     // The entry comes from a manifest whose hybrid signature was verified;
     // vouch for it to the local Nix with the local-only key.
     let sig = app.nix_key.sign(&narinfo::fingerprint(&entry));
-    debug!(path = %entry.path, "offering path to Nix");
+    info!(build = %entry.path.name(), "Nix asked for a build a member offers");
     (
         [(header::CONTENT_TYPE, "text/x-nix-narinfo")],
         narinfo::render(&entry, &sig),

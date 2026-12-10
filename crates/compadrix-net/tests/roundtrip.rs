@@ -36,7 +36,7 @@ impl Handler for TestHandler {
         }]
     }
 
-    async fn nar(&self, hash: StoreHash) -> Option<(u64, NarReader)> {
+    async fn nar(&self, hash: StoreHash, _from: NodeIdentity) -> Option<(u64, NarReader)> {
         self.manifest.get(hash)?;
         Some((
             self.nar.len() as u64,

@@ -19,8 +19,13 @@ pub trait Handler: Send + Sync + 'static {
     /// publishers whose paths it holds.
     fn announcements(&self) -> impl Future<Output = Vec<Announcement>> + Send;
 
-    /// Open the NAR of a path this node offers; `None` if it does not.
-    fn nar(&self, hash: StoreHash) -> impl Future<Output = Option<(u64, NarReader)>> + Send;
+    /// Open the NAR of a path this node offers, for `from`; `None` if it
+    /// does not offer it.
+    fn nar(
+        &self,
+        hash: StoreHash,
+        from: NodeIdentity,
+    ) -> impl Future<Output = Option<(u64, NarReader)>> + Send;
 
     /// `from` says its list of published builds changed. Must return
     /// quickly; any follow-up work happens in the background.
@@ -57,9 +62,10 @@ async fn handle<H: Handler>(
             frame::write(&mut send, &()).await?;
         }
         Request::Announcements => {
+            debug!(?peer, "a member asked what this one offers");
             frame::write(&mut send, &handler.announcements().await).await?;
         }
-        Request::Nar { hash } => match handler.nar(hash).await {
+        Request::Nar { hash } => match handler.nar(hash, peer).await {
             None => frame::write(&mut send, &NarHeader::NotFound).await?,
             Some((nar_size, mut reader)) => {
                 frame::write(&mut send, &NarHeader::Found { nar_size }).await?;

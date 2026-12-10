@@ -102,7 +102,8 @@ fetches it from a peer instead of compiling.
 | Command | Purpose |
 |---|---|
 | `compadrix identity` | Print this host's member identity (created on first use). `--lighthouse` prints its lighthouse identity. |
-| `compadrix status` | Show this host, its lighthouses (live relay connection, identity) and the other members (direct or relayed, round-trip time, what they offer). Exits 2 when something needs attention; `--json` for scripts. On a lighthouse: its relay and identity service. |
+| `compadrix status` | Print this host, the other members and its lighthouses as tables, with shortened keys for a quick comparison and notes on anything that needs attention. Exits 2 when something does; `--json` for scripts. On a lighthouse: its relay and identity service. |
+| `compadrix status --live` | The same, kept up to date on screen until `q` or Ctrl-C, with the most recent events. Answers at once. |
 | `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 | `compadrix published` | List what this publisher shares. |
@@ -157,6 +158,21 @@ HTTP server is off, and its per-client handlers log only errors, so a member
 that disconnects is not reported as a warning). Set `COMPADRIX_LOG` to
 change it, for example `COMPADRIX_LOG=debug`, or
 `COMPADRIX_LOG=error,compadrix_daemon=info` for the quiet setting.
+
+What a member logs at `info`:
+
+| Event | Example |
+|---|---|
+| Found on the local network | `found a member on the local network (mDNS) member=desktop addresses=[…]` |
+| Connections | `connected member=desktop path=direct ip:…`, `member connected to this one`, `connection path changed` |
+| Stuck on the relay | `still connected through the relay after a minute: no direct path (UDP may be blocked on one side)` |
+| Nix asking | `Nix asked for a build a member offers build=myapp-1.0` (misses are `debug`) |
+| Transfers | `fetching path=… from=desktop`, `sending a build this member published build=… to=laptop` |
+| Publishing | `published build=…`, `announced the change to the members that are up`, `member announced that its published builds changed` |
+| Copies | `copied a published build build=… from=desktop` |
+| Lighthouse | `connected to lighthouse`, `lost the connection to lighthouse`, identity check results |
+| Addresses | `public address discovered`, or a warning when none is found |
+| Power | `now on battery: this member will exit when idle`, `now on mains power` |
 
 ## Development
 
