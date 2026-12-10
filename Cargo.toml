@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.7.1"
+version = "1.8.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -49,7 +49,7 @@ getrandom = "0.4"
 rustls = { version = "0.23.48", default-features = false, features = ["std", "ring"] }
 
 # net
-iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "portmapper"] }
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "portmapper", "unstable-net-report"] }
 iroh-relay = { version = "1.6.0", default-features = false, features = ["server", "tls-ring"] }
 async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 

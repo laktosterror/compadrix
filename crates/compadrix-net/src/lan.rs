@@ -32,8 +32,8 @@ const RELAY_ATTRIBUTE: &str = "relay";
 const PROVENANCE: &str = "mdns";
 /// How often peers are asked for (the library's interactive pace).
 const CADENCE: Duration = Duration::from_millis(700);
-/// How often the set of network interfaces is looked at again.
-const RESCAN: Duration = Duration::from_secs(15);
+/// How often lookups that got no answer are cleared away.
+const TIDY: Duration = Duration::from_secs(15);
 /// How long a lookup waits for a peer that has not been seen yet.
 const LOOKUP_WAIT: Duration = Duration::from_secs(10);
 
@@ -47,14 +47,13 @@ pub enum LanEvent {
     },
     /// A peer said goodbye.
     Gone { id: EndpointId },
-    /// The set of usable network interfaces changed.
-    NetworkChanged,
 }
 
 enum Msg {
     Peer(String, Peer),
     Resolve(EndpointId, mpsc::Sender<Result<Item, Error>>),
     Publish(EndpointData),
+    Interfaces(BTreeSet<Ipv4Addr>),
 }
 
 /// mDNS address lookup for an iroh endpoint.
@@ -80,7 +79,7 @@ impl LanLookup {
     pub fn spawn(own: EndpointId) -> Result<(Self, mpsc::Receiver<LanEvent>), String> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::channel(64);
-        let interfaces = lan_interfaces();
+        let interfaces = interfaces();
         let callback_tx = tx.clone();
         let guard = Discoverer::new_interactive(SERVICE.to_string(), peer_name(&own))
             .with_cadence(CADENCE)
@@ -103,6 +102,11 @@ impl LanLookup {
             },
             events_rx,
         ))
+    }
+
+    /// Use this set of interfaces from now on.
+    pub fn set_interfaces(&self, interfaces: BTreeSet<Ipv4Addr>) {
+        let _ = self.tx.send(Msg::Interfaces(interfaces));
     }
 }
 
@@ -146,13 +150,23 @@ async fn run(
 ) {
     let mut known: HashMap<EndpointId, Item> = HashMap::new();
     let mut waiters: Vec<Waiter> = Vec::new();
-    let mut rescan = tokio::time::interval(RESCAN);
-    rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tidy = tokio::time::interval(TIDY);
+    tidy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
                 None => return,
                 Some(Msg::Publish(data)) => announce(&guard, &data),
+                Some(Msg::Interfaces(current)) => {
+                    for gone in interfaces.difference(&current) {
+                        guard.remove_interface_v4(*gone);
+                    }
+                    for new in current.difference(&interfaces) {
+                        guard.add_interface_v4(*new);
+                    }
+                    report_interfaces(&current);
+                    interfaces = current;
+                }
                 Some(Msg::Resolve(id, tx)) => {
                     if let Some(item) = known.get(&id) {
                         let _ = tx.try_send(Ok(item.clone()));
@@ -187,23 +201,9 @@ async fn run(
                     known.insert(id, item);
                 }
             },
-            _ = rescan.tick() => {
+            _ = tidy.tick() => {
                 let now = Instant::now();
                 waiters.retain(|w| w.until > now && !w.tx.is_closed());
-                let Ok(current) = tokio::task::spawn_blocking(lan_interfaces).await else {
-                    continue;
-                };
-                if current != interfaces {
-                    for gone in interfaces.difference(&current) {
-                        guard.remove_interface_v4(*gone);
-                    }
-                    for new in current.difference(&interfaces) {
-                        guard.add_interface_v4(*new);
-                    }
-                    report_interfaces(&current);
-                    interfaces = current;
-                    let _ = events.try_send(LanEvent::NetworkChanged);
-                }
             }
         }
     }
@@ -257,9 +257,9 @@ fn parse_peer_name(name: &str) -> Option<EndpointId> {
     EndpointId::from_bytes(&bytes).ok()
 }
 
-/// IPv4 addresses of the interfaces mDNS can work on: up, able to carry
+/// IPv4 addresses of the interfaces of a local network: up, able to carry
 /// multicast, and neither loopback nor a tunnel.
-fn lan_interfaces() -> BTreeSet<Ipv4Addr> {
+pub fn interfaces() -> BTreeSet<Ipv4Addr> {
     netdev::get_interfaces()
         .into_iter()
         .filter(|i| i.is_up() && i.is_multicast() && !i.is_loopback() && !i.is_tun())

@@ -90,12 +90,19 @@ impl<S: Store> Sharing<S> {
 }
 
 impl<S: Store> Handler for Sharing<S> {
+    async fn connected(&self, from: NodeIdentity) {
+        self.peers.member_arrived(from);
+    }
+
     async fn notified(&self, from: NodeIdentity) {
         info!(member = %self.peers.name_of(&from), "member announced that its published builds changed");
         // A copy fetched here makes the held paths change: forget the cache.
         if let Ok(mut have) = self.have.lock() {
             have.clear();
         }
+        // Also when no copy is made (replicate off, or on battery): the
+        // next time Nix asks, the answer must include the new build.
+        self.peers.forget_answers().await;
         self.replicator.announced(from);
     }
 

@@ -1,7 +1,7 @@
 //! Cryptography for compadrix.
 //!
 //! * Signatures: Ed25519 **and** ML-DSA-87 — both must verify.
-//! * Key establishment: X25519 + ML-KEM-1024 hybrid TLS 1.3 group ([`kx`]).
+//! * Key establishment: the X25519MLKEM768 hybrid TLS 1.3 group ([`kx`]).
 //! * Fingerprints: SHA3-256.
 
 pub mod identity;

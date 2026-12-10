@@ -283,6 +283,26 @@ in
         // hardening;
       };
 
+      # Run on every switch to a new configuration: asks the daemon which of
+      # the builds it copied from other members the system now uses, so the
+      # journal says when a copy saved a download or a build. Nix itself is
+      # silent about paths that are already in the store.
+      systemd.services.compadrix-usage = {
+        description = "compadrix: note which copied builds are now in use";
+        wantedBy = [ "sysinit-reactivation.target" ];
+        after = [ "compadrix.socket" ];
+        serviceConfig = {
+          Type = "oneshot";
+          User = "compadrix";
+          Group = "compadrix";
+          # Never fail a switch over this.
+          ExecStart = "-${lib.getExe cfg.package} status --json";
+          StandardOutput = "null";
+          StandardError = "null";
+          TimeoutStartSec = 60;
+        };
+      };
+
       # Started at boot so the member shares what it has. When it exits
       # (idle on battery) the sockets bring it back: Nix asking for a path,
       # or a finished build to publish.

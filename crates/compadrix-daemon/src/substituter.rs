@@ -1,6 +1,8 @@
 //! The local HTTP binary cache that Nix talks to.
 
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap, future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant,
+};
 
 use axum::{
     Json, Router,
@@ -25,6 +27,12 @@ use crate::{
 
 /// The published builds, for status: read on demand from the publisher.
 pub type PublishedFn = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
+/// Lists the copies of other members' builds held here.
+pub type CopiesFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Vec<crate::replicate::CopyStatus>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub struct App {
     pub peers: Arc<Peers>,
@@ -41,6 +49,7 @@ pub struct App {
     /// Package names published automatically (`publish`).
     pub publish: Vec<String>,
     pub published: PublishedFn,
+    pub copies: CopiesFn,
 }
 
 impl std::fmt::Debug for App {
@@ -120,7 +129,9 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
         app.peers.status().await
     };
     let roots = (app.published)();
+    let copies = (app.copies)().await;
     Json(serde_json::json!({
+        "copies": copies,
         "version": env!("CARGO_PKG_VERSION"),
         "identity": app.identity,
         "mode": app.mode,
@@ -135,6 +146,7 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
             "peer_port": app.bind.map(|b| b.port()),
             "addresses": app.peers.addresses(),
         },
+        "reach": app.peers.reach(),
         "publishing": {
             "names": app.publish,
             "builds": roots.len(),

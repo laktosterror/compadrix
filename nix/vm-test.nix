@@ -179,6 +179,34 @@ pkgs.testers.runNixOSTest {
         status = client.succeed("compadrix status --json")
         print(status)
         assert '"verified"' in status, "lighthouse identity was not verified"
+        # Members and lighthouses say which version they run.
+        import json
+        report = json.loads(status)
+        proven = [l for l in report["lighthouses"] if l["identity"] == "verified"]
+        assert proven, "no lighthouse was verified"
+        for entry in proven:
+            assert entry.get("version") == report["version"], entry
+        told = {m["name"]: m.get("version") for m in report["members"]}
+        assert told["publisher"] == report["version"], told
+        assert "VERSION" in client.succeed("compadrix status")
+
+    with subtest("a copy that comes into use is reported"):
+        held = json.loads(client.succeed("compadrix status --json"))["copies"]
+        mine = [c for c in held if c["build"] == "myapp-0.1.0"]
+        assert [(c["from"], c["in_use"]) for c in mine] == [("publisher", False)], held
+        client.fail("journalctl -u compadrix.service | grep -q 'a copied build is now in use'")
+        # As a new system generation would: something lasting refers to it.
+        client.succeed(f"nix-store --add-root /root/uses-myapp --realise {out}")
+        # What a switch to a new configuration starts.
+        client.succeed("systemctl start compadrix-usage.service")
+        client.wait_until_succeeds(
+            "journalctl -u compadrix.service | grep 'a copied build is now in use' | grep -q myapp-0.1.0",
+            timeout=60,
+        )
+        assert "1 in use: myapp-0.1.0 from publisher" in client.succeed("compadrix status")
+        # Reported once, not on every look.
+        client.succeed("systemctl start compadrix-usage.service")
+        assert client.succeed("journalctl -u compadrix.service | grep -c 'a copied build is now in use'").strip() == "1"
 
     with subtest("unpublished builds are not shared"):
         client.fail(f"nix-store --realise {other}")

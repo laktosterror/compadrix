@@ -27,6 +27,19 @@ pub struct ReplicateSettings {
     pub state_dir: PathBuf,
 }
 
+/// One build held as a copy.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CopyStatus {
+    /// Its name, such as `myapp-1.2`.
+    pub build: String,
+    /// The member that published it.
+    pub from: String,
+    /// Whether something on this machine besides compadrix refers to it.
+    pub in_use: bool,
+    #[serde(skip)]
+    path: String,
+}
+
 pub struct Replicator<S> {
     store: Arc<S>,
     peers: Arc<Peers>,
@@ -65,6 +78,78 @@ impl<S: Store> Replicator<S> {
 
     fn roots_dir(&self) -> PathBuf {
         self.settings.state_dir.join("replicas")
+    }
+
+    /// The copies held here, and whether this machine uses each one: a
+    /// system generation, profile or `result` link refers to it. A copy
+    /// seen in use for the first time is logged, since Nix itself says
+    /// nothing when a build it needs is already there.
+    pub async fn copies(&self) -> Vec<CopyStatus> {
+        let roots = self.roots_dir();
+        let mut copies = Vec::new();
+        let Ok(mut members) = tokio::fs::read_dir(&roots).await else {
+            return copies;
+        };
+        while let Ok(Some(member)) = members.next_entry().await {
+            let Ok(identity) = member.file_name().to_string_lossy().parse::<NodeIdentity>() else {
+                continue;
+            };
+            let from = self.peers.name_of(&identity);
+            let Ok(mut links) = tokio::fs::read_dir(member.path()).await else {
+                continue;
+            };
+            while let Ok(Some(link)) = links.next_entry().await {
+                let base = link.file_name().to_string_lossy().into_owned();
+                let Ok(path) = StorePath::from_basename(&base) else {
+                    continue;
+                };
+                let in_use = self
+                    .store
+                    .used_elsewhere(&path, &roots)
+                    .await
+                    .unwrap_or(false);
+                copies.push(CopyStatus {
+                    build: path.name().to_owned(),
+                    from: from.clone(),
+                    in_use,
+                    path: base,
+                });
+            }
+        }
+        copies.sort_by(|a, b| (&a.build, &a.from).cmp(&(&b.build, &b.from)));
+        self.report_newly_used(&copies).await;
+        copies
+    }
+
+    /// Log copies that came into use since the last look. What was already
+    /// reported is kept on disk, so a restart does not repeat it.
+    async fn report_newly_used(&self, copies: &[CopyStatus]) {
+        let file = self.roots_dir().join("in-use.json");
+        let known: HashSet<String> = tokio::fs::read(&file)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let now: HashSet<String> = copies
+            .iter()
+            .filter(|c| c.in_use)
+            .map(|c| c.path.clone())
+            .collect();
+        for copy in copies
+            .iter()
+            .filter(|c| c.in_use && !known.contains(&c.path))
+        {
+            info!(
+                build = %copy.build,
+                from = %copy.from,
+                "a copied build is now in use here: no download or build was needed"
+            );
+        }
+        if now != known
+            && let Ok(bytes) = serde_json::to_vec(&now)
+        {
+            let _ = tokio::fs::write(&file, bytes).await;
+        }
     }
 
     /// `from` announced a change. Returns at once; copying happens in the
@@ -109,6 +194,9 @@ impl<S: Store> Replicator<S> {
             .peers
             .accepted_from(&from)
             .into_iter()
+            // Only the newest build of each package; older ones are still
+            // fetched when something asks for them.
+            .filter(|e| e.latest)
             .map(|e| e.path)
             .filter(|p| {
                 self.settings.only.is_empty() || name_matches(p.name(), &self.settings.only)
@@ -125,12 +213,19 @@ impl<S: Store> Replicator<S> {
                 return;
             }
         };
-        for path in wanted.iter().filter(|p| !present.contains(*p)) {
-            match self
-                .store
-                .replicate(path, &self.roots_dir().join(from.to_string()))
-                .await
-            {
+        let pins = self.roots_dir().join(from.to_string());
+        for path in &wanted {
+            let held = present.contains(path);
+            // Already here and pinned: nothing to do. Already here without
+            // a pin (it was the latest before, then not, and is again; or
+            // this machine built it): only the pin is added.
+            if held && pins.join(path.basename()).is_symlink() {
+                continue;
+            }
+            match self.store.replicate(path, &pins).await {
+                Ok(()) if held => {
+                    debug!(build = %path.name(), from = %name, "pinned a build that was already here")
+                }
                 Ok(()) => info!(build = %path.name(), from = %name, "copied a published build"),
                 Err(e) => {
                     warn!(build = %path.name(), from = %name, error = %e, "could not copy a published build");

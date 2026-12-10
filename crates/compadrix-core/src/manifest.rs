@@ -16,6 +16,9 @@ pub struct ManifestEntry {
     pub references: Vec<StorePath>,
     /// Deriver as a full store path or basename, if known.
     pub deriver: Option<String>,
+    /// The newest build of its package on the publisher. Members copy
+    /// these unasked; everything else is fetched only when needed.
+    pub latest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

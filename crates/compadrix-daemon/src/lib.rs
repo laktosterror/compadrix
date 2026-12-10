@@ -335,6 +335,13 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
             state_dir: config.state_dir.clone(),
         },
     ));
+    let copies: substituter::CopiesFn = {
+        let replicator = replicator.clone();
+        Arc::new(move || {
+            let replicator = replicator.clone();
+            Box::pin(async move { replicator.copies().await })
+        })
+    };
     tasks.spawn(
         monitor::Monitor {
             node: node.clone(),
@@ -355,6 +362,9 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         activity.clone(),
         replicator,
     ));
+    // Registered before anything dials: requests are answered on
+    // connections this member opens as well as on ones opened to it.
+    node.set_handler(sharing.clone());
     let serving = node.clone();
     tasks.spawn(async move { serving.serve(sharing).await });
 
@@ -369,6 +379,10 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         }
     });
 
+    // Say hello to the members. One that published while this machine was
+    // away learns it is back, and tells it what is new.
+    peers.refresh_in_background();
+
     let app = Arc::new(App {
         peers: peers.clone(),
         nix_key,
@@ -382,6 +396,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         bind: config.bind,
         publish: config.publish.clone(),
         published,
+        copies,
     });
     info!(
         substituter = %listener.local_addr().map_or_else(|_| config.listen.to_string(), |a| a.to_string()),

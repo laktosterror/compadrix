@@ -9,8 +9,7 @@ help of an optional lighthouse you host yourself.
   `myapp-deps`. Nothing cache.nixos.org already has, and no other dependencies
   unless you ask for them.
 - **Post-quantum.** Ed25519 **and** ML-DSA-87 signatures (both must verify),
-  X25519 + ML-KEM-1024 key exchange (standard X25519MLKEM768 as a
-  fallback).
+  X25519MLKEM768 key exchange, and nothing else.
 - **Declarative.** Trusting a node is one line of Nix config.
 - **Peer to peer.** Every node re-shares what it has fetched, so a build stays
   available when the machine that made it is off. Only publishers' signatures
@@ -102,7 +101,8 @@ fetches it from a peer instead of compiling.
 | Command | Purpose |
 |---|---|
 | `compadrix identity` | Print this host's member identity (created on first use). `--lighthouse` prints its lighthouse identity. |
-| `compadrix status` | Print this host, the other members and its lighthouses as tables, with shortened keys for a quick comparison and notes on anything that needs attention. Exits 2 when something does; `--json` for scripts. On a lighthouse: its relay and identity service. |
+| `compadrix status` | Print this host, the other members and its lighthouses as tables, with shortened keys for a quick comparison, the compadrix version each one runs, and notes on anything that needs attention. Exits 2 when something does; `--json` for scripts. On a lighthouse: its relay and identity service. |
+| | The REACH block says what this machine found out about its own network: the public IPv4 and IPv6 address the lighthouses see, whether the router shows each lighthouse a different address (known only with two lighthouses), where local discovery runs, and a verdict such as `outgoing UDP looks blocked` or `difficult NAT`. |
 | `compadrix status --live` | The same, kept up to date on screen until `q` or Ctrl-C, with the most recent events. Answers at once. |
 | `compadrix publish <path>…` | Publish store paths explicitly, regardless of name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
@@ -119,7 +119,7 @@ fetches it from a peer instead of compiling.
 | `publishDependencies` | `false` | Also share differently named, non-upstream paths a build depends on. |
 | `keepGenerations` | `null` | Keep only the newest N builds per package. |
 | `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
-| `replicate` | `on-ac` | Fetch a copy of builds other members announce: `off`, `on-ac` or `always`. |
+| `replicate` | `on-ac` | Fetch a copy of the latest build of each package other members announce: `off`, `on-ac` or `always`. Older builds are fetched only on demand. |
 | `replicateOnly` | `[ ]` | Package names to copy; empty copies everything accepted. |
 | `stayAwake` | `on-ac` | Stay up and share on mains power; exit when idle on battery. `always` and `never` override. |
 | `idleTimeout` | `300` | Idle seconds before a node on battery exits. |
@@ -169,7 +169,7 @@ What a member logs at `info`:
 | Nix asking | `Nix asked for a build a member offers build=myapp-1.0` (misses are `debug`) |
 | Transfers | `fetching path=… from=desktop`, `sending a build this member published build=… to=laptop` |
 | Publishing | `published build=…`, `announced the change to the members that are up`, `member announced that its published builds changed` |
-| Copies | `copied a published build build=… from=desktop` |
+| Copies | `copied a published build build=… from=desktop`, and after a switch to a configuration that uses one: `a copied build is now in use here: no download or build was needed` |
 | Network changes | `local network discovery (mDNS) is active on these addresses`, `this machine's network changed: connecting to the members again`, `announced the change to members that came back` |
 | Lighthouse | `connected to lighthouse`, `lost the connection to lighthouse`, identity check results |
 | Addresses | `public address discovered`, or a warning when none is found |
@@ -215,27 +215,9 @@ Workspace layout:
 
 ## Areas to explore
 
-Not built. Ideas for making direct connections more likely, and for saying
-why when they fail.
+Not built. Ideas for making direct connections more likely. `compadrix
+status` already says why they fail, under REACH.
 
-- **Explain reachability in `compadrix status`.** Today a member on relay
-  shows `via relay` without a reason. A REACH block could show the public
-  IPv4 and IPv6 address, whether the router granted a port mapping, which
-  addresses mDNS runs on, and a verdict:
-
-  ```
-  REACH
-  public IPv4   198.51.100.9 · port differs per lighthouse (41022, 58817)
-  public IPv6   none
-  router        no port mapping offered
-  local network mDNS on 192.168.1.42
-  verdict       ▲ difficult NAT: direct only to members with a fixed or mapped port
-  ```
-
-  It would tell apart the two usual causes: outgoing UDP blocked (no public
-  address at all) and a NAT that gives a new outside port per destination.
-  Telling the second needs two lighthouses, or one reachable over IPv4 and
-  IPv6. A member on relay would carry the reason under its row.
 - **Getting past a difficult NAT with what exists.** IPv6 on the members and
   the lighthouse, so there is no NAT to punch; one member with a forwarded
   UDP port and its public address in `members.<name>.addrs`; a VPN address in

@@ -6,7 +6,7 @@
 //! closures, minus everything available upstream.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -68,6 +68,16 @@ pub fn matching_pattern<'a>(name: &str, patterns: &'a [String]) -> Option<&'a st
                 .strip_prefix(p)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     })
+}
+
+/// A store path name without its version, as Nix splits it: the version
+/// starts at the first dash that is followed by a digit.
+#[must_use]
+pub fn package_name(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    (0..bytes.len().saturating_sub(1))
+        .find(|&i| bytes[i] == b'-' && bytes[i + 1].is_ascii_digit())
+        .map_or(name, |i| &name[..i])
 }
 
 #[must_use]
@@ -152,8 +162,19 @@ impl<S: Store> Publisher<S> {
     ) -> Result<Self> {
         let manifest_file = settings.state_dir.join("manifest.bin");
         let manifest = match std::fs::read(&manifest_file) {
-            Ok(bytes) => Manifest::decode(&bytes)
-                .with_context(|| format!("corrupt manifest at {}", manifest_file.display()))?,
+            // Written by another version, or damaged: it is derived data,
+            // rebuilt from the list of published builds at startup.
+            Ok(bytes) => Manifest::decode(&bytes).unwrap_or_else(|e| {
+                info!(error = %e, "the stored manifest cannot be read; rebuilding it");
+                // Its version is lost with it. Versions follow the clock,
+                // but several changes within one second run ahead of it, so
+                // start a little ahead: members ignore a version that is
+                // lower than one they have seen.
+                Manifest {
+                    version: unix_now() + 60,
+                    entries: Vec::new(),
+                }
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Manifest::default(),
             Err(e) => {
                 return Err(e).with_context(|| format!("reading {}", manifest_file.display()));
@@ -257,6 +278,7 @@ impl<S: Store> Publisher<S> {
     async fn entries_for(&self, roots: &mut Vec<Root>) -> Result<Vec<ManifestEntry>> {
         let mut entries: HashMap<StoreHash, ManifestEntry> = HashMap::new();
         let mut kept = Vec::with_capacity(roots.len());
+        let latest = self.latest_of(roots);
         for root in roots.drain(..) {
             let Ok(path) = root.path.parse::<StorePath>() else {
                 warn!(path = %root.path, "ignoring an unreadable entry in the list of published builds");
@@ -292,8 +314,14 @@ impl<S: Store> Publisher<S> {
                         nar_size: info.nar_size,
                         references: info.references,
                         deriver: info.deriver,
+                        latest: false,
                     },
                 );
+            }
+            if latest.contains(&root.path)
+                && let Some(entry) = entries.get_mut(&path.hash())
+            {
+                entry.latest = true;
             }
             kept.push(root);
         }
@@ -303,17 +331,35 @@ impl<S: Store> Publisher<S> {
         Ok(entries)
     }
 
+    /// The package a published build belongs to: its name without the
+    /// version. `myapp-1.2` and `myapp-1.3` are one package; `myapp-tools-1.0`
+    /// is another, even though the `publish` name `myapp` covers both.
+    fn package_of(&self, root: &Root) -> String {
+        let name = root.path.parse::<StorePath>().map(|p| p.name().to_owned());
+        package_name(&name.unwrap_or_default()).to_owned()
+    }
+
+    /// The newest published build of each package.
+    fn latest_of(&self, roots: &[Root]) -> HashSet<String> {
+        let mut newest: HashMap<String, &Root> = HashMap::new();
+        for root in roots {
+            let slot = newest.entry(self.package_of(root)).or_insert(root);
+            // The later path wins a tie, so the answer does not depend on
+            // the order of the list.
+            if (root.published_at, &root.path) > (slot.published_at, &slot.path) {
+                *slot = root;
+            }
+        }
+        newest.into_values().map(|r| r.path.clone()).collect()
+    }
+
     /// Apply the generation limit: per package, keep the newest N roots.
     /// Returns the roots that were dropped.
     fn prune(&self, roots: &mut Vec<Root>) -> Vec<Root> {
         let Some(keep) = self.settings.keep_generations else {
             return Vec::new();
         };
-        let group = |root: &Root| -> String {
-            let name = root.path.parse::<StorePath>().map(|p| p.name().to_owned());
-            let name = name.unwrap_or_default();
-            matching_pattern(&name, &self.settings.patterns).map_or(name.clone(), str::to_owned)
-        };
+        let group = |root: &Root| self.package_of(root);
         // Newest first; stable for equal timestamps.
         roots.sort_by_key(|root| std::cmp::Reverse(root.published_at));
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -415,9 +461,12 @@ impl<S: Store> Publisher<S> {
         }
         // Root first, so the closure cannot be collected while we work.
         self.store.add_root(path, &self.roots_dir()).await?;
+        // Strictly later than everything published before, so "newest"
+        // is never a tie between two builds made in the same second.
+        let newest = roots.iter().map(|r| r.published_at).max().unwrap_or(0);
         roots.push(Root {
             path: text,
-            published_at: unix_now(),
+            published_at: unix_now().max(newest + 1),
         });
         let dropped = self.prune(&mut roots);
 
@@ -715,9 +764,26 @@ mod tests {
         let v1 = p.manifest().version;
         assert!(v1 >= unix_now() - 5, "versions track wall-clock time");
 
+        let latest = |p: &Publisher<MemoryStore>| -> Vec<String> {
+            let mut names: Vec<String> = p
+                .manifest()
+                .entries
+                .iter()
+                .filter(|e| e.latest)
+                .map(|e| e.path.name().to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // The build is the latest of its package; what it brings along is not.
+        assert_eq!(latest(&p), ["myapp-0.1.0"]);
+
         // V2 shares DEP: only one new path.
         assert_eq!(p.publish(&V2.parse().unwrap(), false).await.unwrap(), 1);
         assert!(p.manifest().version > v1);
+        // A newer build of the same package takes over as the latest.
+        assert_eq!(names(&p), ["myapp-0.1.0", "myapp-0.2.0", "myapp-deps-1"]);
+        assert_eq!(latest(&p), ["myapp-0.2.0"]);
 
         // Removing V1 keeps DEP, which V2 still needs.
         assert_eq!(p.unpublish(V1).await.unwrap(), 1);
@@ -733,7 +799,6 @@ mod tests {
         // State survives a reload, and the version does not go back.
         p.publish(&MYTOOL.parse().unwrap(), false).await.unwrap();
         let version = p.manifest().version;
-        let (_, _, _) = (store, &p, &dir);
         let reloaded = Publisher::load(
             Arc::new(MemoryStore::new()),
             Arc::new(SecretIdentity::from_master([1; 32])),
@@ -742,6 +807,24 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.manifest().version, version);
         assert_eq!(reloaded.roots().len(), 1);
+
+        // A manifest written by another version (here: cut short) does not
+        // stop the daemon. It is rebuilt from the list of published builds,
+        // with a version that still only goes up.
+        let bytes = std::fs::read(dir.join("manifest.bin")).unwrap();
+        std::fs::write(dir.join("manifest.bin"), &bytes[..bytes.len() - 1]).unwrap();
+        let upgraded = Publisher::load(
+            store,
+            Arc::new(SecretIdentity::from_master([1; 32])),
+            p.settings.clone(),
+        )
+        .unwrap();
+        assert!(upgraded.manifest().entries.is_empty());
+        assert_eq!(upgraded.roots().len(), 1);
+        upgraded.reconcile().await.unwrap();
+        assert_eq!(names(&upgraded), ["mytool-1.0"]);
+        assert!(upgraded.manifest().entries.iter().all(|e| e.latest));
+        assert!(upgraded.manifest().version >= version);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -783,6 +866,19 @@ mod tests {
             ["crate-serde-1.0.tar.gz", "myapp-1.0.0", "myapp-deps-1"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn package_names_drop_the_version() {
+        assert_eq!(package_name("myapp-0.1.0"), "myapp");
+        assert_eq!(package_name("myapp-tools-0.1.0"), "myapp-tools");
+        assert_eq!(package_name("myapp-deps-1"), "myapp-deps");
+        assert_eq!(
+            package_name("my-app2-unstable-2026-01-01"),
+            "my-app2-unstable"
+        );
+        assert_eq!(package_name("myapp"), "myapp");
+        assert_eq!(package_name("myapp-"), "myapp-");
     }
 
     #[tokio::test]

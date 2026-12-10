@@ -117,5 +117,12 @@ pkgs.testers.runNixOSTest {
             print(laptop.succeed("compadrix status --json; ip -br addr; ip route"))
             print(builder.succeed("compadrix status --json"))
             raise
+
+    with subtest("only the latest build of a package is kept as a copy"):
+        replicas = "ls /var/lib/compadrix/replicas/*/"
+        laptop.wait_until_succeeds(f"{replicas} | grep -q myapp-0.2.0", timeout=60)
+        laptop.wait_until_fails(f"{replicas} | grep -q myapp-0.1.0", timeout=60)
+        # The older build is still published and fetched when asked for.
+        builder.succeed("compadrix published | grep -q myapp-0.1.0")
   '';
 }

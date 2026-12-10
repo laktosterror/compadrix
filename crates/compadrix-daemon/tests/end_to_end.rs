@@ -176,10 +176,10 @@ async fn publish_and_substitute() {
     assert_eq!(hook(&hook_socket, &[APP], false).await.published, 0);
 
     // The laptop is up, so it is told and takes a copy of what it accepts
-    // from the desktop without its Nix ever asking: the build and its
-    // dependency, not the upstream path.
+    // from the desktop without its Nix ever asking. It asks for the build,
+    // the latest of its package; Nix brings what the build depends on.
     let wanted: std::collections::HashSet<StorePath> =
-        [APP, DEPS].iter().map(|p| p.parse().unwrap()).collect();
+        [APP].iter().map(|p| p.parse().unwrap()).collect();
     for _ in 0..100 {
         if cli_store.replicated() == wanted {
             break;
@@ -400,7 +400,17 @@ async fn a_node_reshares_what_it_fetched() {
     // Laptop A fetches from the desktop…
     let app: StorePath = APP.parse().unwrap();
     let narinfo = format!("/{}.narinfo", app.hash());
-    assert_eq!(http_get(a_http, &narinfo).await.0, 200);
+    // The desktop tells A a moment after publishing; until then A answers
+    // from what it learned when it started.
+    let mut found = 0;
+    for _ in 0..50 {
+        found = http_get(a_http, &narinfo).await.0;
+        if found == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(found, 200);
     let (status, body) = http_get(a_http, &format!("/nar/{}.nar", app.hash())).await;
     assert_eq!((status, &body), (200, &nar));
     // …and Nix adds the path to A's store.

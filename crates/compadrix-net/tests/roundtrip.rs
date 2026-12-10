@@ -58,6 +58,7 @@ fn manifest(nar: &[u8]) -> Manifest {
             nar_size: nar.len() as u64,
             references: vec![],
             deriver: None,
+            latest: true,
         }],
     }
 }
@@ -115,6 +116,12 @@ async fn manifest_and_nar_roundtrip() {
         .connect(&pub_secret.identity(), &addrs, true)
         .await
         .unwrap();
+    // Each side learned which version the other runs.
+    assert_eq!(conn.software(), Some(env!("CARGO_PKG_VERSION")));
+    let said = client.peer_version(&pub_secret.identity()).unwrap();
+    assert!(said.compatible());
+    assert_eq!(said.software.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
     let announcements = conn.announcements().await.unwrap();
     assert_eq!(announcements.len(), 1);
     assert_eq!(announcements[0].publisher, pub_secret.identity());
@@ -131,6 +138,107 @@ async fn manifest_and_nar_roundtrip() {
     assert!(conn.nar(StoreHash([9; 20])).await.unwrap().is_none());
 
     conn.close();
+    client.close().await;
+    publisher.close().await;
+}
+
+/// One connection serves both directions: the member that was dialed asks
+/// over the connection the other one opened, without dialing back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_used_in_both_directions() {
+    let a_secret = Arc::new(SecretIdentity::from_master([1; 32]));
+    let b_secret = Arc::new(SecretIdentity::from_master([2; 32]));
+    let handler = |secret: &Arc<SecretIdentity>, nar: &[u8]| TestHandler {
+        secret: secret.clone(),
+        manifest: manifest(nar),
+        nar: nar.to_vec(),
+        forge_with: None,
+    };
+    let a = node(&a_secret, &[&b_secret], true).await;
+    let a_addrs = spawn_publisher(&a, handler(&a_secret, b"from a"));
+    // B answers requests too, but nobody is given its address.
+    let b = node(&b_secret, &[&a_secret], false).await;
+    b.set_handler(Arc::new(handler(&b_secret, b"from b")));
+
+    assert!(a.existing(&b_secret.identity()).is_none());
+    let to_a = b
+        .connect(&a_secret.identity(), &a_addrs, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        to_a.announcements().await.unwrap()[0].publisher,
+        a_secret.identity()
+    );
+
+    // A reaches B over that same connection: it has no address to dial.
+    let mut to_b = None;
+    for _ in 0..50 {
+        to_b = a.existing(&b_secret.identity());
+        if to_b.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(to_b.is_some(), "the accepted connection is known to A");
+    let to_b = a.connect(&b_secret.identity(), &[], false).await.unwrap();
+    let from_b = to_b.announcements().await.unwrap();
+    assert_eq!(from_b[0].publisher, b_secret.identity());
+    // And B, asked to connect again, reuses it instead of dialing.
+    let again = b.connect(&a_secret.identity(), &[], false).await.unwrap();
+    assert!(again.is_alive());
+
+    a.close().await;
+    b.close().await;
+}
+
+/// Two members that trust each other but speak different protocol
+/// versions do not work together, and each can say what the other runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_protocol_version_is_incompatible_and_named() {
+    let pub_secret = Arc::new(SecretIdentity::from_master([1; 32]));
+    let cli_secret = Arc::new(SecretIdentity::from_master([2; 32]));
+    let publisher = node(&pub_secret, &[&cli_secret], true).await;
+    let addrs = spawn_publisher(
+        &publisher,
+        TestHandler {
+            secret: pub_secret.clone(),
+            manifest: manifest(b"x"),
+            nar: b"x".to_vec(),
+            forge_with: None,
+        },
+    );
+    let client = node(&cli_secret, &[&pub_secret], false).await;
+    let theirs = compadrix_core::wire::PROTOCOL_VERSION + 1;
+    client.speak_protocol(theirs);
+
+    let err = client
+        .connect(&pub_secret.identity(), &addrs, true)
+        .await
+        .unwrap_err();
+    // The dialing side is told, with the version the other one runs.
+    match &err {
+        NetError::Incompatible { software, protocol } => {
+            assert_eq!(software.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(*protocol, compadrix_core::wire::PROTOCOL_VERSION);
+        }
+        other => panic!("expected an incompatible version, got {other}"),
+    }
+    assert!(err.to_string().contains("update all members together"));
+
+    // The accepting side remembers what the dialer said too.
+    let mut said = None;
+    for _ in 0..50 {
+        said = publisher.peer_version(&cli_secret.identity());
+        if said.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let said = said.expect("the accepting side saw the hello");
+    assert!(!said.compatible());
+    assert_eq!(said.protocol, theirs);
+    assert_eq!(said.software.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
     client.close().await;
     publisher.close().await;
 }

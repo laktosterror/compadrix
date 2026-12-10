@@ -1,19 +1,12 @@
-//! X25519 + ML-KEM hybrid key exchange for TLS 1.3 (rustls).
+//! X25519MLKEM768 hybrid key exchange for TLS 1.3 (rustls).
 //!
-//! Two groups share one implementation and the X25519MLKEM768 share layout:
-//! the ML-KEM part first, then X25519.
-//!
-//! * [`X25519_MLKEM1024`] is preferred. There is no IANA codepoint for this
-//!   combination, so a private-use `NamedGroup` is used; both ends must run
-//!   compadrix.
-//! * [`X25519_MLKEM768`] is the standard group (IANA `0x11EC`), offered as a
-//!   fallback for TLS peers that support it but not the private group. Two
-//!   compadrix ends always settle on ML-KEM-1024, and TLS 1.3's signed
-//!   transcript keeps an attacker from forcing the fallback without
-//!   breaking X25519MLKEM768 itself.
+//! The standard post-quantum hybrid group (IANA `0x11EC`): an ML-KEM-768
+//! share followed by an X25519 share. It is the only group compadrix offers,
+//! so a connection uses it or fails; there is nothing to fall back to.
+//! rustls with ring has no post-quantum group of its own, hence this one.
 
 use ml_kem::{
-    DecapsulationKey768, DecapsulationKey1024, EncapsulationKey768, EncapsulationKey1024,
+    DecapsulationKey768, EncapsulationKey768,
     kem::{Decapsulate as _, Encapsulate as _, Generate as _, KeyExport as _, TryKeyInit as _},
 };
 use rustls::{
@@ -25,16 +18,10 @@ use zeroize::Zeroizing;
 
 const X25519_LEN: usize = 32;
 
-/// Private-use TLS group id for X25519MLKEM1024.
-pub const GROUP: NamedGroup = NamedGroup::Unknown(0xFE42);
-
 /// IANA TLS group id for X25519MLKEM768.
-pub const GROUP_MLKEM768: NamedGroup = NamedGroup::X25519MLKEM768;
+pub const GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
 
-/// The preferred hybrid group, ready to be put in a rustls `CryptoProvider`.
-pub static X25519_MLKEM1024: &dyn SupportedKxGroup = &X25519MlKem1024;
-
-/// The standard hybrid group, offered after [`X25519_MLKEM1024`].
+/// The group, ready to be put in a rustls `CryptoProvider`.
 pub static X25519_MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 
 fn bad_share() -> Error {
@@ -144,22 +131,13 @@ macro_rules! hybrid_group {
 }
 
 hybrid_group!(
-    X25519MlKem1024,
-    Active1024,
-    DecapsulationKey1024,
-    EncapsulationKey1024,
-    1568,
-    1568,
-    GROUP
-);
-hybrid_group!(
     X25519MlKem768,
     Active768,
     DecapsulationKey768,
     EncapsulationKey768,
     1184,
     1088,
-    GROUP_MLKEM768
+    GROUP
 );
 
 #[cfg(test)]
@@ -187,18 +165,8 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_1024() {
-        roundtrip(X25519_MLKEM1024, 1568, 1568);
-    }
-
-    #[test]
     fn roundtrip_768() {
         roundtrip(X25519_MLKEM768, 1184, 1088);
-    }
-
-    #[test]
-    fn rejects_bad_shares_1024() {
-        rejects_bad_shares(X25519_MLKEM1024, 1568);
     }
 
     #[test]
@@ -207,8 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_differ() {
-        assert_ne!(X25519_MLKEM1024.name(), X25519_MLKEM768.name());
+    fn is_the_standard_group() {
         assert_eq!(u16::from(X25519_MLKEM768.name()), 0x11EC);
     }
 }

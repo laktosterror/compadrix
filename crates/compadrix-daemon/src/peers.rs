@@ -26,9 +26,10 @@ use crate::{activity::Guarded, publisher::name_matches};
 const INDEX_TTL: Duration = Duration::from_secs(30);
 /// How long to leave an unreachable node alone.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
-/// How often, and how many times, a missed announcement is tried again.
+/// How often, and how many times, a missed announcement is tried again
+/// before waiting for the member to connect by itself.
 const ANNOUNCE_RETRY: Duration = Duration::from_secs(15);
-const ANNOUNCE_RETRIES: usize = 40;
+const ANNOUNCE_RETRIES: usize = 4;
 /// How long to wait before asking again a lighthouse that did not answer.
 const LIGHTHOUSE_NO_ANSWER_RETRY: Duration = Duration::from_secs(15);
 /// How long this node waits for its own connection to a lighthouse before
@@ -80,6 +81,16 @@ impl Default for PeerSettings {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MemberStatus {
     pub name: String,
+    /// The compadrix version it said it runs the last time the two said
+    /// hello. Members older than 1.8 do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// It speaks another protocol version, so the two cannot work together.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incompatible: bool,
+    /// Its protocol version is lower than this machine's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub older: bool,
     /// Its configured `cpx1…` identity.
     pub identity: String,
     pub connected: bool,
@@ -113,6 +124,10 @@ pub struct MemberStatus {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LighthouseStatus {
     pub name: String,
+    /// The compadrix version it said it runs when it proved its identity.
+    /// Lighthouses older than 1.8 do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub url: String,
     /// The identity pinned for it, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +235,8 @@ struct State {
     proof_notes: Vec<Option<String>>,
     /// When each unreachable member last failed, and why.
     errors: HashMap<NodeIdentity, (Instant, String)>,
+    /// The version each lighthouse said it runs.
+    lighthouse_versions: Vec<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -237,6 +254,8 @@ pub struct Peers {
     refresh_queued: AtomicBool,
     /// Counts announcements, so a retry stops when a newer one starts.
     announce_round: AtomicU64,
+    /// Members (positions in `peers`) not yet told about the latest change.
+    unannounced: std::sync::Mutex<std::collections::HashSet<usize>>,
 }
 
 fn known_file(dir: &std::path::Path, publisher: &NodeIdentity) -> PathBuf {
@@ -285,6 +304,7 @@ impl Peers {
             state: Mutex::new(State {
                 seen,
                 proof_notes: vec![None; proofs.len()],
+                lighthouse_versions: vec![None; proofs.len()],
                 proofs,
                 ..State::default()
             }),
@@ -293,6 +313,7 @@ impl Peers {
             last_status: RwLock::default(),
             refresh_queued: AtomicBool::new(false),
             announce_round: AtomicU64::new(0),
+            unannounced: std::sync::Mutex::default(),
         };
         this.load_known();
         this
@@ -391,8 +412,13 @@ impl Peers {
                 self.node.wait_online(RELAY_STARTUP_WAIT).await;
             }
             let outcome = match self.node.verify_lighthouse(&lighthouse.url, key).await {
-                Ok(()) => {
-                    info!(lighthouse = %lighthouse.name, "lighthouse proved its identity");
+                Ok(version) => {
+                    info!(
+                        lighthouse = %lighthouse.name,
+                        version = version.as_deref().unwrap_or("unknown"),
+                        "lighthouse proved its identity"
+                    );
+                    state.lighthouse_versions[i] = version;
                     Proof::Verified
                 }
                 Err(e) => {
@@ -428,9 +454,8 @@ impl Peers {
     }
 
     async fn conn(&self, state: &mut State, spec: &PeerSpec) -> Result<PeerConn, NetError> {
-        if let Some(conn) = state.conns.get(&spec.identity).filter(|c| c.is_alive()) {
-            return Ok(conn.clone());
-        }
+        // The node hands back a live connection in either direction, or
+        // dials.
         let conn = self.node.connect(&spec.identity, &spec.addrs, true).await?;
         state.conns.insert(spec.identity, conn.clone());
         Ok(conn)
@@ -622,6 +647,12 @@ impl Peers {
         self.refresh().await;
     }
 
+    /// What the members offer changed: ask them again at the next lookup
+    /// instead of answering from the remembered list.
+    pub async fn forget_answers(&self) {
+        self.state.lock().await.refreshed = None;
+    }
+
     /// Refresh after `member` got in touch. It is evidently up, so it is
     /// asked even if an earlier attempt to reach it failed a moment ago.
     pub async fn refresh_after_word_from(&self, member: &NodeIdentity) {
@@ -674,12 +705,14 @@ impl Peers {
             self.check_lighthouses(&mut state).await;
         }
         let round = self.announce_round.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut missed = self.announce_to((0..self.peers.len()).collect()).await;
+        let missed = self.announce_to((0..self.peers.len()).collect()).await;
         let told = self.peers.len() - missed.len();
+        self.set_unannounced(round, &missed);
         if !missed.is_empty() {
             // A member that was out of reach just now (a network change, a
-            // restart) is told once it is back, instead of finding out at
-            // its next poll.
+            // restart) is tried a few more times. After that this member
+            // stops trying: one that comes back connects to this one, and
+            // is told then (see `member_arrived`).
             let this = Arc::clone(self);
             tokio::spawn(async move {
                 for _ in 0..ANNOUNCE_RETRIES {
@@ -688,47 +721,112 @@ impl Peers {
                     if this.announce_round.load(Ordering::SeqCst) != round {
                         return;
                     }
-                    let before = missed.len();
-                    missed = this.announce_to(missed).await;
-                    if missed.len() < before {
+                    let waiting = this.unannounced();
+                    if waiting.is_empty() {
+                        return;
+                    }
+                    let missed = this.announce_to(waiting.clone()).await;
+                    this.set_unannounced(round, &missed);
+                    if missed.len() < waiting.len() {
                         info!(
-                            members = before - missed.len(),
+                            members = waiting.len() - missed.len(),
                             "announced the change to members that came back"
                         );
                     }
-                    if missed.is_empty() {
-                        return;
-                    }
+                }
+                let waiting = this.unannounced();
+                if !waiting.is_empty() {
+                    debug!(
+                        members = waiting.len(),
+                        "some members are away; they are told when they connect"
+                    );
                 }
             });
         }
         told
     }
 
-    /// Announce to the members at these positions in `peers`; returns the
-    /// ones that could not be told.
-    async fn announce_to(&self, targets: Vec<usize>) -> Vec<usize> {
-        let mut missed = Vec::new();
-        for i in targets {
-            let spec = &self.peers[i];
-            let attempt = async {
-                let conn = {
-                    let mut state = self.state.lock().await;
-                    self.conn(&mut state, spec).await?
-                };
-                conn.notify().await
-            };
-            let error = match tokio::time::timeout(REFRESH_TIMEOUT, attempt).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => "timed out".to_owned(),
-            };
-            debug!(member = %spec.name, error, "could not announce a new build");
-            if let Some(stale) = self.state.lock().await.conns.remove(&spec.identity) {
-                stale.close();
-            }
-            missed.push(i);
+    /// A member connected to this one. If it missed the last announcement
+    /// because it was away, it is told now.
+    pub fn member_arrived(self: &Arc<Self>, member: NodeIdentity) {
+        let Some(i) = self.peers.iter().position(|p| p.identity == member) else {
+            return;
+        };
+        let round = self.announce_round.load(Ordering::SeqCst);
+        // Taken off the list first, so two connections in a row announce once.
+        let was_waiting = self
+            .unannounced
+            .lock()
+            .is_ok_and(|mut waiting| waiting.remove(&i));
+        if !was_waiting {
+            return;
         }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if this.announce_to(vec![i]).await.is_empty() {
+                info!(member = %this.peers[i].name, "announced the change to a member that came back");
+            } else if this.announce_round.load(Ordering::SeqCst) == round
+                && let Ok(mut waiting) = this.unannounced.lock()
+            {
+                waiting.insert(i);
+            }
+        });
+    }
+
+    fn unannounced(&self) -> Vec<usize> {
+        self.unannounced
+            .lock()
+            .map(|waiting| waiting.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record who still has to be told, unless a newer change took over.
+    fn set_unannounced(&self, round: u64, missed: &[usize]) {
+        if self.announce_round.load(Ordering::SeqCst) == round
+            && let Ok(mut waiting) = self.unannounced.lock()
+        {
+            *waiting = missed.iter().copied().collect();
+        }
+    }
+
+    /// Announce to the members at these positions in `peers`, all at once;
+    /// returns the ones that could not be told.
+    async fn announce_to(self: &Arc<Self>, targets: Vec<usize>) -> Vec<usize> {
+        let mut attempts = tokio::task::JoinSet::new();
+        for i in targets {
+            let this = Arc::clone(self);
+            attempts.spawn(async move {
+                let spec = &this.peers[i];
+                let attempt = async {
+                    // Dialed without holding the state: one member that
+                    // does not answer must not hold up the others.
+                    let conn = this.node.connect(&spec.identity, &spec.addrs, true).await?;
+                    this.state
+                        .lock()
+                        .await
+                        .conns
+                        .insert(spec.identity, conn.clone());
+                    conn.notify().await
+                };
+                let error = match tokio::time::timeout(REFRESH_TIMEOUT, attempt).await {
+                    Ok(Ok(())) => return None,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "timed out".to_owned(),
+                };
+                debug!(member = %spec.name, error, "could not announce a new build");
+                if let Some(stale) = this.state.lock().await.conns.remove(&spec.identity) {
+                    stale.close();
+                }
+                Some(i)
+            });
+        }
+        let mut missed = Vec::new();
+        while let Some(outcome) = attempts.join_next().await {
+            if let Ok(Some(i)) = outcome {
+                missed.push(i);
+            }
+        }
+        missed.sort_unstable();
         missed
     }
 
@@ -791,6 +889,12 @@ impl Peers {
     #[must_use]
     pub fn addresses(&self) -> Vec<SocketAddr> {
         self.node.direct_addrs()
+    }
+
+    /// What this machine found out about its own network.
+    #[must_use]
+    pub fn reach(&self) -> compadrix_net::Reach {
+        self.node.reach()
     }
 
     /// The name of the lighthouse at `url`, for showing relayed paths.
@@ -863,7 +967,11 @@ impl Peers {
                 .iter()
                 .map(|spec| {
                     let published = known.get(&spec.identity).map(|k| &k.manifest.entries);
-                    let conn = state.conns.get(&spec.identity).filter(|c| c.is_alive());
+                    let said = self.node.peer_version(&spec.identity);
+                    // In either direction: the member may have connected
+                    // to this one without this one asking it anything yet.
+                    let conn = self.node.existing(&spec.identity);
+                    let conn = conn.as_ref();
                     let path = conn.and_then(PeerConn::path);
                     let error = conn
                         .is_none()
@@ -871,6 +979,11 @@ impl Peers {
                         .flatten();
                     MemberStatus {
                         name: spec.name.clone(),
+                        version: said.as_ref().and_then(|v| v.software.clone()),
+                        incompatible: said.as_ref().is_some_and(|v| !v.compatible()),
+                        older: said
+                            .as_ref()
+                            .is_some_and(|v| v.protocol < compadrix_core::wire::PROTOCOL_VERSION),
                         identity: spec.identity.to_string(),
                         connected: conn.is_some(),
                         path: path
@@ -904,9 +1017,11 @@ impl Peers {
                 .lighthouses
                 .iter()
                 .zip(state.proofs.iter().zip(&state.proof_notes))
-                .map(|(l, ((proof, retry_at), note))| {
+                .zip(&state.lighthouse_versions)
+                .map(|((l, ((proof, retry_at), note)), version)| {
                     let relay = self.node.relay_state(&l.url);
                     LighthouseStatus {
+                        version: version.clone(),
                         reason: note.clone(),
                         name: l.name.clone(),
                         url: l.url.clone(),

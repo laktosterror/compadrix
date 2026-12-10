@@ -1,6 +1,6 @@
-//! Which hybrid key exchange group TLS settles on: ML-KEM-1024 between
-//! compadrix ends, X25519MLKEM768 with a peer that only speaks the standard
-//! group, and nothing classical.
+//! The one key exchange group TLS may settle on: X25519MLKEM768, between
+//! compadrix ends and with any peer that speaks the standard group. Nothing
+//! classical.
 
 use std::sync::Arc;
 
@@ -98,7 +98,7 @@ fn handshake(
 }
 
 #[test]
-fn compadrix_ends_use_mlkem1024_without_retry() {
+fn compadrix_ends_use_mlkem768_without_retry() {
     let (group, flights) = handshake(
         compadrix_net::crypto_provider(),
         compadrix_net::crypto_provider(),
@@ -110,18 +110,18 @@ fn compadrix_ends_use_mlkem1024_without_retry() {
 }
 
 #[test]
-fn node_falls_back_to_mlkem768_with_a_standard_server() {
-    // The server asks for X25519MLKEM768 with a HelloRetryRequest.
+fn node_works_with_a_standard_server() {
+    // Such as a reverse proxy that terminates TLS in front of a lighthouse.
     let (group, flights) = handshake(compadrix_net::crypto_provider(), standard_only()).unwrap();
-    assert_eq!(group, kx::GROUP_MLKEM768);
-    assert_eq!(flights, 3, "one HelloRetryRequest round trip");
+    assert_eq!(group, kx::GROUP);
+    assert_eq!(flights, 2, "no HelloRetryRequest round trip");
 }
 
 #[test]
 fn lighthouse_accepts_mlkem768_from_a_standard_client() {
     // The client offers only the standard group.
     let (group, _) = handshake(standard_only(), compadrix_net::crypto_provider()).unwrap();
-    assert_eq!(group, kx::GROUP_MLKEM768);
+    assert_eq!(group, kx::GROUP);
 }
 
 #[test]

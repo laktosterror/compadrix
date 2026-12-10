@@ -25,6 +25,59 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub(crate) struct Authenticated {
     pub identity: NodeIdentity,
+    /// The compadrix version the other side says it runs.
+    pub software: Option<String>,
+    /// The protocol version it speaks; not necessarily ours.
+    pub protocol: u16,
+}
+
+impl Authenticated {
+    /// Fails when the other side speaks another protocol version.
+    fn compatible(self, ours: u16) -> Result<Self, NetError> {
+        if self.protocol == ours {
+            Ok(self)
+        } else {
+            Err(NetError::Incompatible {
+                software: self.software,
+                protocol: self.protocol,
+            })
+        }
+    }
+}
+
+/// The version of this build, sent along with every hello.
+const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
+
+/// Write a hello followed by this build's version. The version trails the
+/// message, so a reader that does not know about it reads the hello alone.
+async fn write_hello<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    hello: &Hello,
+) -> Result<(), NetError> {
+    let mut bytes = postcard::to_stdvec(hello)?;
+    bytes.extend(postcard::to_stdvec(SOFTWARE)?);
+    frame::write_bytes(w, &bytes).await
+}
+
+/// Read a hello and the version after it, if the sender added one.
+async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<(Hello, Option<String>), NetError> {
+    let bytes = frame::read_bytes(r, MAX_HELLO_FRAME).await?;
+    let (hello, rest) = postcard::take_from_bytes::<Hello>(&bytes)?;
+    Ok((hello, software_in(rest)))
+}
+
+/// The version string in the bytes after a hello. It is not signed and only
+/// shown to the user, so anything unusual is dropped.
+fn software_in(rest: &[u8]) -> Option<String> {
+    let text: String = postcard::from_bytes(rest).ok()?;
+    let plain = !text.is_empty()
+        && text.len() <= 32
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
+    plain.then_some(text)
 }
 
 fn exported(conn: &Connection) -> Result<[u8; 32], NetError> {
@@ -34,9 +87,9 @@ fn exported(conn: &Connection) -> Result<[u8; 32], NetError> {
     Ok(ekm)
 }
 
-fn hello(secret: &SecretIdentity, domain: &str, ekm: &[u8; 32]) -> Hello {
+fn hello(secret: &SecretIdentity, domain: &str, ekm: &[u8; 32], protocol: u16) -> Hello {
     Hello {
-        version: PROTOCOL_VERSION,
+        version: protocol,
         mldsa87_public: secret.mldsa87_public().to_vec(),
         signature: secret.sign(domain, ekm),
     }
@@ -45,16 +98,10 @@ fn hello(secret: &SecretIdentity, domain: &str, ekm: &[u8; 32]) -> Hello {
 fn check(
     conn: &Connection,
     trusted: &HashMap<NodeIdentity, String>,
-    hello: &Hello,
+    (hello, software): &(Hello, Option<String>),
     domain: &str,
     ekm: &[u8; 32],
 ) -> Result<Authenticated, NetError> {
-    if hello.version != PROTOCOL_VERSION {
-        return Err(NetError::Handshake(format!(
-            "unsupported version {}",
-            hello.version
-        )));
-    }
     let identity = NodeIdentity {
         ed25519: *conn.remote_id().as_bytes(),
         pq_hash: pq_fingerprint(&hello.mldsa87_public),
@@ -70,7 +117,11 @@ fn check(
         &hello.signature,
     )
     .map_err(|e| NetError::Handshake(e.to_string()))?;
-    Ok(Authenticated { identity })
+    Ok(Authenticated {
+        identity,
+        software: software.clone(),
+        protocol: hello.version,
+    })
 }
 
 /// Whether any trusted identity uses this Ed25519 key. Cheap pre-filter.
@@ -83,6 +134,7 @@ pub(crate) async fn dial(
     conn: &Connection,
     secret: &SecretIdentity,
     trusted: &HashMap<NodeIdentity, String>,
+    protocol: u16,
 ) -> Result<Authenticated, NetError> {
     let ekm = exported(conn)?;
     let run = async {
@@ -90,10 +142,10 @@ pub(crate) async fn dial(
             .open_bi()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        frame::write(&mut send, &hello(secret, DOMAIN_HELLO_DIAL, &ekm)).await?;
+        write_hello(&mut send, &hello(secret, DOMAIN_HELLO_DIAL, &ekm, protocol)).await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
-        let theirs: Hello = frame::read(&mut recv, MAX_HELLO_FRAME).await?;
-        check(conn, trusted, &theirs, DOMAIN_HELLO_ACCEPT, &ekm)
+        let theirs = read_hello(&mut recv).await?;
+        check(conn, trusted, &theirs, DOMAIN_HELLO_ACCEPT, &ekm)?.compatible(protocol)
     };
     tokio::time::timeout(TIMEOUT, run)
         .await
@@ -104,6 +156,7 @@ pub(crate) async fn accept(
     conn: &Connection,
     secret: &SecretIdentity,
     trusted: &HashMap<NodeIdentity, String>,
+    protocol: u16,
 ) -> Result<Authenticated, NetError> {
     if !ed25519_trusted(conn, trusted) {
         return Err(NetError::Untrusted);
@@ -114,12 +167,22 @@ pub(crate) async fn accept(
             .accept_bi()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        let theirs: Hello = frame::read(&mut recv, MAX_HELLO_FRAME).await?;
+        let theirs = read_hello(&mut recv).await?;
         // Verify before revealing anything signed by us.
         let peer = check(conn, trusted, &theirs, DOMAIN_HELLO_DIAL, &ekm)?;
-        frame::write(&mut send, &hello(secret, DOMAIN_HELLO_ACCEPT, &ekm)).await?;
+        // A trusted member on another protocol version still gets our
+        // hello, so both sides can say which version the other runs.
+        write_hello(
+            &mut send,
+            &hello(secret, DOMAIN_HELLO_ACCEPT, &ekm, protocol),
+        )
+        .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
-        Ok(peer)
+        if peer.protocol != protocol {
+            // Let it read the hello before the connection goes away.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed()).await;
+        }
+        peer.compatible(protocol)
     };
     tokio::time::timeout(TIMEOUT, run)
         .await
@@ -137,9 +200,14 @@ pub(crate) async fn lighthouse_prove(
             .open_uni()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        frame::write(
+        write_hello(
             &mut send,
-            &hello(secret, compadrix_core::wire::DOMAIN_LIGHTHOUSE, &ekm),
+            &hello(
+                secret,
+                compadrix_core::wire::DOMAIN_LIGHTHOUSE,
+                &ekm,
+                PROTOCOL_VERSION,
+            ),
         )
         .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
@@ -153,17 +221,18 @@ pub(crate) async fn lighthouse_prove(
 }
 
 /// Node side: check that the lighthouse holds the pinned hybrid identity.
+/// Returns the version it says it runs, if it said.
 pub(crate) async fn lighthouse_verify(
     conn: &Connection,
     pinned: &NodeIdentity,
-) -> Result<(), NetError> {
+) -> Result<Option<String>, NetError> {
     let ekm = exported(conn)?;
     let run = async {
         let mut recv = conn
             .accept_uni()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        let theirs: Hello = frame::read(&mut recv, MAX_HELLO_FRAME).await?;
+        let (theirs, software) = read_hello(&mut recv).await?;
         let identity = NodeIdentity {
             ed25519: *conn.remote_id().as_bytes(),
             pq_hash: pq_fingerprint(&theirs.mldsa87_public),
@@ -178,7 +247,8 @@ pub(crate) async fn lighthouse_verify(
             &ekm,
             &theirs.signature,
         )
-        .map_err(|e| NetError::Handshake(e.to_string()))
+        .map_err(|e| NetError::Handshake(e.to_string()))?;
+        Ok(software)
     };
     tokio::time::timeout(TIMEOUT, run)
         .await

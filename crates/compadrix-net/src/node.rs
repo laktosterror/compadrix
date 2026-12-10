@@ -46,6 +46,41 @@ impl RelaySpec {
     }
 }
 
+/// Starts answering a member's requests on a connection.
+#[derive(Clone)]
+struct ServeOn(Arc<dyn Fn(Connection, NodeIdentity) + Send + Sync>);
+
+impl std::fmt::Debug for ServeOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServeOn")
+    }
+}
+
+/// What this endpoint found out about its own network by probing the
+/// lighthouses. `None` fields were not determined.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Reach {
+    /// Whether a probe has completed at all.
+    pub checked: bool,
+    /// A UDP probe over IPv4 / IPv6 got an answer from a lighthouse.
+    pub udp_v4: bool,
+    pub udp_v6: bool,
+    /// The address this machine is seen from, per family.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_v4: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_v6: Option<SocketAddr>,
+    /// The router shows a different address to different lighthouses, which
+    /// defeats hole punching. Known only with two lighthouses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_varies: Option<bool>,
+    /// A captive portal seems to intercept traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captive_portal: Option<bool>,
+    /// Local addresses used for finding members on this network (mDNS).
+    pub local_discovery: Vec<std::net::Ipv4Addr>,
+}
+
 /// The live state of this endpoint's connection to a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayState {
@@ -109,6 +144,17 @@ pub struct Node {
     relays: Arc<RwLock<Vec<RelayUrl>>>,
     /// Signalled when the set of network interfaces changed.
     network_changed: Arc<tokio::sync::Notify>,
+    /// What each member said it runs, in either direction.
+    versions: Arc<RwLock<HashMap<NodeIdentity, crate::PeerVersion>>>,
+    /// The live connection to each member. One connection serves both
+    /// directions, whichever side opened it; the newest one wins.
+    live: Arc<RwLock<HashMap<NodeIdentity, PeerConn>>>,
+    /// Starts serving requests on a connection; set by [`Node::serve`].
+    serve_on: Arc<std::sync::OnceLock<ServeOn>>,
+    /// Whether members are looked for on the local network.
+    mdns: bool,
+    /// The protocol version said in hellos; only tests change it.
+    protocol: Arc<std::sync::atomic::AtomicU16>,
 }
 
 fn parse_relay(url: &str) -> Result<RelayUrl, NetError> {
@@ -162,26 +208,31 @@ impl Node {
         if let Some(addr) = config.bind {
             builder = builder.bind_addr(addr).map_err(|e| bind_err(&e))?;
         }
+        let mdns_on = config.mdns;
         // Built here, not by the endpoint, so discoveries can be reported.
         let mut mdns = None;
         if config.mdns {
             let own_id = SecretKey::from_bytes(&config.secret.ed25519_seed()).public();
             match crate::lan::LanLookup::spawn(own_id) {
                 Ok((lookup, events)) => {
-                    builder = builder.address_lookup(lookup);
-                    mdns = Some(events);
+                    builder = builder.address_lookup(lookup.clone());
+                    mdns = Some((lookup, events));
                 }
                 Err(e) => warn!(error = %e, "local network discovery (mDNS) is unavailable"),
             }
         }
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
         let network_changed = Arc::new(tokio::sync::Notify::new());
-        if let Some(events) = mdns {
-            tokio::spawn(report_local_discoveries(
-                events,
-                config.trusted.clone(),
+        let mut lookup = None;
+        if let Some((mdns, events)) = mdns {
+            tokio::spawn(report_local_discoveries(events, config.trusted.clone()));
+            lookup = Some(mdns);
+        }
+        if !matches!(config.role, Role::Lighthouse) {
+            tokio::spawn(watch_network(
                 endpoint.clone(),
                 network_changed.clone(),
+                lookup,
             ));
         }
         debug!(identity = %config.secret.identity(), sockets = ?endpoint.bound_sockets(), "endpoint bound");
@@ -192,11 +243,80 @@ impl Node {
             trusted: Arc::new(config.trusted),
             relays: Arc::new(RwLock::new(urls)),
             network_changed,
+            versions: Arc::default(),
+            live: Arc::default(),
+            serve_on: Arc::default(),
+            mdns: mdns_on,
+            protocol: Arc::new(std::sync::atomic::AtomicU16::new(
+                compadrix_core::wire::PROTOCOL_VERSION,
+            )),
         })
     }
 
+    /// Pretend to speak another protocol version. For tests.
+    #[doc(hidden)]
+    pub fn speak_protocol(&self, version: u16) {
+        self.protocol
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The live connection to `member`, if there is one, whichever side
+    /// opened it.
+    #[must_use]
+    pub fn existing(&self, member: &NodeIdentity) -> Option<PeerConn> {
+        self.live
+            .read()
+            .ok()?
+            .get(member)
+            .filter(|c| c.is_alive())
+            .cloned()
+    }
+
+    /// Answer requests with `handler`, on connections members open to this
+    /// node and on the ones it opens itself. Call before the first
+    /// [`Node::connect`]; [`Node::serve`] then accepts connections.
+    pub fn set_handler<H: Handler>(&self, handler: Arc<H>) {
+        let serve = ServeOn(Arc::new(move |conn, peer| {
+            tokio::spawn(rpc::serve_connection(conn, peer, handler.clone()));
+        }));
+        let _ = self.serve_on.set(serve);
+    }
+
+    /// What probing the lighthouses says about this machine's network.
+    #[must_use]
+    pub fn reach(&self) -> Reach {
+        let local_discovery = if self.mdns {
+            crate::lan::interfaces().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let Some(report) = self.endpoint.net_report().get() else {
+            return Reach {
+                local_discovery,
+                ..Reach::default()
+            };
+        };
+        Reach {
+            checked: true,
+            udp_v4: report.udp_v4,
+            udp_v6: report.udp_v6,
+            public_v4: report.global_v4.map(SocketAddr::V4),
+            public_v6: report.global_v6.map(SocketAddr::V6),
+            address_varies: report.mapping_varies_by_dest_ipv4,
+            captive_portal: report.captive_portal,
+            local_discovery,
+        }
+    }
+
+    /// What a member said it runs the last time it said hello, whether
+    /// it could then be worked with or not.
+    #[must_use]
+    pub fn peer_version(&self, member: &NodeIdentity) -> Option<crate::PeerVersion> {
+        self.versions.read().ok()?.get(member).cloned()
+    }
+
     /// Resolves each time the set of network interfaces has changed (a
-    /// network joined or left). Only reported while mDNS is on.
+    /// network joined or left).
     pub async fn network_changed(&self) {
         self.network_changed.notified().await;
     }
@@ -297,6 +417,10 @@ impl Node {
         if !self.trusted.contains_key(peer) {
             return Err(NetError::Untrusted);
         }
+        // A connection the member opened to this node serves as well.
+        if let Some(conn) = self.existing(peer) {
+            return Ok(conn);
+        }
         let id =
             EndpointId::from_bytes(&peer.ed25519).map_err(|e| NetError::Connect(e.to_string()))?;
         let mut addr = EndpointAddr::new(id);
@@ -321,14 +445,27 @@ impl Node {
             .map_err(|_| NetError::Timeout("connect"))?
             .map_err(|e| NetError::Connect(e.to_string()))?;
 
-        match handshake::dial(&conn, &self.secret, &self.trusted).await {
+        let protocol = self.protocol.load(std::sync::atomic::Ordering::Relaxed);
+        let outcome = handshake::dial(&conn, &self.secret, &self.trusted, protocol).await;
+        // The member dialed is the one that answered: its transport key is
+        // checked by the connection itself.
+        remember_version(&self.versions, *peer, &outcome);
+        match outcome {
             Ok(auth) if auth.identity == *peer => {
                 let conn = PeerConn {
                     conn,
                     identity: auth.identity,
+                    software: auth.software,
                 };
                 info!(member = %name, path = %describe_path(conn.path().as_ref()), "connected");
                 tokio::spawn(report_path_changes(conn.clone(), name));
+                if let Ok(mut live) = self.live.write() {
+                    live.insert(*peer, conn.clone());
+                }
+                // The member may ask over this connection too.
+                if let Some(serve) = self.serve_on.get() {
+                    (serve.0)(conn.conn.clone(), *peer);
+                }
                 Ok(conn)
             }
             Ok(_) => {
@@ -346,9 +483,13 @@ impl Node {
 
     /// Accept connections and serve `handler` until the endpoint closes.
     pub async fn serve<H: Handler>(&self, handler: Arc<H>) {
+        self.set_handler(handler.clone());
         while let Some(incoming) = self.endpoint.accept().await {
             let (secret, trusted, handler) =
                 (self.secret.clone(), self.trusted.clone(), handler.clone());
+            let versions = self.versions.clone();
+            let live = self.live.clone();
+            let protocol = self.protocol.load(std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let conn = match incoming.await {
                     Ok(conn) => conn,
@@ -357,16 +498,46 @@ impl Node {
                         return;
                     }
                 };
-                match handshake::accept(&conn, &secret, &trusted).await {
+                let outcome = handshake::accept(&conn, &secret, &trusted, protocol).await;
+                // Whoever holds this transport key and passed the check, or
+                // was told apart only by its protocol version, is a member.
+                if let Some(id) = trusted
+                    .keys()
+                    .find(|id| id.ed25519 == *conn.remote_id().as_bytes())
+                {
+                    remember_version(&versions, *id, &outcome);
+                }
+                match outcome {
                     Ok(peer) => {
                         let name = trusted.get(&peer.identity).cloned().unwrap_or_default();
                         info!(member = %name, "member connected to this one");
+                        // This node asks the member over the same connection.
+                        if let Ok(mut live) = live.write() {
+                            live.insert(
+                                peer.identity,
+                                PeerConn {
+                                    conn: conn.clone(),
+                                    identity: peer.identity,
+                                    software: peer.software.clone(),
+                                },
+                            );
+                        }
+                        handler.connected(peer.identity).await;
                         rpc::serve_connection(conn, peer.identity, handler).await;
                     }
                     // Anyone can reach the socket; strangers are routine.
                     Err(NetError::Untrusted) => {
                         debug!("turned away a connection from an unknown key");
                         conn.close(1u32.into(), b"rejected");
+                    }
+                    Err(e @ NetError::Incompatible { .. }) => {
+                        let name = trusted
+                            .iter()
+                            .find(|(id, _)| id.ed25519 == *conn.remote_id().as_bytes())
+                            .map(|(_, name)| name.clone())
+                            .unwrap_or_default();
+                        warn!(member = %name, reason = %e, "turned a member away");
+                        conn.close(1u32.into(), b"incompatible");
                     }
                     Err(e) => {
                         warn!(error = %e, "a known node failed to authenticate");
@@ -402,7 +573,7 @@ impl Node {
         &self,
         url: &str,
         pinned: &NodeIdentity,
-    ) -> Result<(), NetError> {
+    ) -> Result<Option<String>, NetError> {
         let id = EndpointId::from_bytes(&pinned.ed25519)
             .map_err(|e| NetError::Connect(e.to_string()))?;
         let addr = EndpointAddr::new(id).with_relay_url(parse_relay(url)?);
@@ -420,6 +591,29 @@ impl Node {
 
     pub async fn close(&self) {
         self.endpoint.close().await;
+    }
+}
+
+/// Keep what a hello told us about the other side's version.
+fn remember_version(
+    versions: &RwLock<HashMap<NodeIdentity, crate::PeerVersion>>,
+    member: NodeIdentity,
+    outcome: &Result<handshake::Authenticated, NetError>,
+) {
+    let said = match outcome {
+        Ok(auth) => crate::PeerVersion {
+            software: auth.software.clone(),
+            protocol: auth.protocol,
+        },
+        Err(NetError::Incompatible { software, protocol }) => crate::PeerVersion {
+            software: software.clone(),
+            protocol: *protocol,
+        },
+        // Nothing verified was said.
+        Err(_) => return,
+    };
+    if let Ok(mut versions) = versions.write() {
+        versions.insert(member, said);
     }
 }
 
@@ -457,12 +651,42 @@ async fn report_path_changes(conn: PeerConn, name: String) {
     debug!(member = %name, "connection closed");
 }
 
+/// How often the set of network interfaces is looked at.
+const NETWORK_CHECK: Duration = Duration::from_secs(15);
+
+/// Notice when a network is joined or left (Wi-Fi coming up, a cable, a
+/// dock): have the endpoint look at its paths again, move local discovery
+/// to the new interfaces, and let the daemon reconnect to the members.
+async fn watch_network(
+    endpoint: Endpoint,
+    changed: Arc<tokio::sync::Notify>,
+    lookup: Option<crate::lan::LanLookup>,
+) {
+    let mut known = crate::lan::interfaces();
+    let mut check = tokio::time::interval(NETWORK_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while !endpoint.is_closed() {
+        check.tick().await;
+        let Ok(current) = tokio::task::spawn_blocking(crate::lan::interfaces).await else {
+            continue;
+        };
+        if current == known {
+            continue;
+        }
+        debug!(before = ?known, now = ?current, "network interfaces changed");
+        known = current.clone();
+        if let Some(lookup) = &lookup {
+            lookup.set_interfaces(current);
+        }
+        endpoint.network_change().await;
+        changed.notify_waiters();
+    }
+}
+
 /// Say which members are found on the local network, and when they go.
 async fn report_local_discoveries(
     mut events: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>,
     trusted: HashMap<NodeIdentity, String>,
-    endpoint: Endpoint,
-    network_changed: Arc<tokio::sync::Notify>,
 ) {
     use crate::lan::LanEvent;
     let name_of = |id: &EndpointId| {
@@ -489,11 +713,6 @@ async fn report_local_discoveries(
                     ),
                 }
             }
-            // Have the endpoint look at its paths again right away.
-            LanEvent::NetworkChanged => {
-                endpoint.network_change().await;
-                network_changed.notify_waiters();
-            }
             LanEvent::Gone { id } => {
                 if seen.remove(&id).is_some()
                     && let Some(name) = name_of(&id)
@@ -510,12 +729,19 @@ async fn report_local_discoveries(
 pub struct PeerConn {
     conn: Connection,
     identity: NodeIdentity,
+    software: Option<String>,
 }
 
 impl PeerConn {
     #[must_use]
     pub const fn identity(&self) -> NodeIdentity {
         self.identity
+    }
+
+    /// The compadrix version the other side says it runs.
+    #[must_use]
+    pub fn software(&self) -> Option<&str> {
+        self.software.as_deref()
     }
 
     /// Whether the underlying connection is still open.

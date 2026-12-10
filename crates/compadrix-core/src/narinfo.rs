@@ -73,6 +73,7 @@ mod tests {
                     .unwrap(),
             ],
             deriver: Some("/nix/store/chx9ymlffxhrgn0rfy5g7rda17702pj4-glibc.drv".into()),
+            latest: true,
         }
     }
 

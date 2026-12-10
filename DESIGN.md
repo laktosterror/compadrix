@@ -53,21 +53,17 @@ lighthouse. The older `enable = true` with `mode` still selects one role.
 | Purpose | Algorithm |
 |---|---|
 | Signatures | Ed25519 **and** ML-DSA-87; both must verify |
-| Key exchange | X25519 + ML-KEM-1024, then X25519MLKEM768 as a fallback |
+| Key exchange | X25519MLKEM768 (X25519 + ML-KEM-768), and nothing else |
 | Fingerprints | SHA3-256 |
 
 - Ed25519 is required by iroh (endpoint ids, relay authentication) and by Nix
   (narinfo signatures). Wherever compadrix decides trust it is paired with
   ML-DSA-87 and never relied on alone.
-- The TLS 1.3 provider offers two hybrid groups and nothing classical: the
-  private-use X25519 + ML-KEM-1024 group (codepoint `0xFE42`) first, then the
-  standard X25519MLKEM768 (`0x11EC`). Two compadrix ends always negotiate
-  ML-KEM-1024. The fallback is used only with a TLS peer that supports the
-  standard group and not the private one, such as a reverse proxy that
-  terminates TLS in front of a lighthouse. Traffic relayed between members
-  stays end-to-end encrypted with ML-KEM-1024 either way, and TLS 1.3
-  authenticates the offered groups, so forcing the fallback means breaking
-  X25519MLKEM768.
+- The TLS 1.3 provider offers one key exchange group: the standard hybrid
+  X25519MLKEM768 (`0x11EC`). There is no fallback, classical or otherwise,
+  so a connection uses it or fails. Being the standard group, it also works
+  through a reverse proxy that terminates TLS in front of a lighthouse, if
+  the proxy supports it. Signatures stay at the higher level: ML-DSA-87.
 - The ML-DSA and ML-KEM implementations (RustCrypto `ml-dsa`, `ml-kem`) have
   not been independently audited, which is one reason every use is hybrid.
 
@@ -179,10 +175,24 @@ available while any member that has it is up, even if its publisher is not.
 When a member publishes or withdraws a build it tells every member it can
 reach at that moment. A member that is told, and whose `replicate` setting
 allows it (`on-ac` by default: only on mains power), asks its own Nix to
-fetch the builds it accepts from that publisher and pins them with a GC root.
-It then holds the build: it is already in the store when needed there, and
-it can be served after the builder has gone away. Copies of builds the
-publisher withdraws are unpinned.
+fetch the latest build of each package it accepts from that publisher and
+pins it with a GC root. It then holds the build: it is already in the store
+when needed there, and it can be served after the builder has gone away.
+
+Only the latest build of a package is copied. The publisher marks it in its
+signed manifest: per name in `publish`, the build published last. When a
+newer build arrives the copy of the older one is unpinned, as are copies of
+builds the publisher withdraws; Nix removes them at its next garbage
+collection. Older builds stay published and are fetched on demand.
+
+When a rebuild needs a build that is already held as a copy, Nix finds it
+in the store and asks nobody, so nothing shows that the copy saved a
+download or a build. The daemon therefore looks at what keeps each copy
+alive: once something besides its own pin refers to one (a system
+generation, a profile, a `result` link), it logs that the copy is in use,
+once, and `compadrix status` lists copies as `in use` or `held`. It looks
+whenever the status is asked for, and the NixOS module asks after every
+switch to a new configuration.
 
 This only ever speeds things up. A member that was away is not told and
 fetches on demand as described above. `replicateOnly` limits copying to
@@ -253,10 +263,15 @@ Two limits of this design are worth knowing:
   is direct. Something that transparently forwards to the real lighthouse
   passes, and sees only what any network path sees: encrypted packets.
 
-## Wire protocol — ALPN `compadrix/1`
+## Wire protocol — ALPN `compadrix/1`, protocol version 2
 
 Messages are postcard-encoded, length-prefixed frames. One QUIC stream per
 request.
+
+Two members share one connection, whichever of them opened it: each asks
+the other over it. A member that comes back after its network changed, or
+after being away, connects to the others, and they reach it over that
+connection instead of having to find a way to it themselves.
 
 ```
 Hello          { version, ML-DSA-87 public key, hybrid signature over the session }
@@ -264,7 +279,16 @@ Announcements  -> [ { publisher, publisher key, signed manifest, have: [hash] } 
 Nar            { hash } -> zstd byte stream
 ```
 
-Members of different protocol versions do not talk to each other.
+Every hello ends with the sender's compadrix version. It is unsigned and
+only shown to the user.
+
+The ALPN stays the same across releases, so members on any version can say
+hello. Two trusted members whose protocol versions differ exchange hellos,
+learn which version the other runs, and then close the connection: nothing
+else is exchanged between them. `compadrix status` shows such a member as
+`1.9.0 (incompatible)`, or `older (incompatible)` for a member from before
+1.8, which does not say its version. A lighthouse's version does not matter
+to members and is only shown.
 
 ## Commands
 
@@ -308,8 +332,8 @@ Members of different protocol versions do not talk to each other.
   interface. A member whose firewall is shut is seen by the others but
   reaches nobody. After a member's network goes down and comes back, a new
   build still arrives: that member connects to the others afresh, and an
-  announcement that could not be delivered is tried again every 15 seconds
-  for ten minutes.
+  announcement that could not be delivered is tried again for a minute;
+  after that the publisher waits, and tells the member when it connects.
 
 ## Not built or not tested
 

@@ -101,4 +101,12 @@ pub trait Store: Send + Sync + 'static {
         cache_url: &str,
         path: &StorePath,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Whether anything besides the GC roots inside `own_roots` keeps
+    /// `path` alive: a system generation, a profile, a `result` link.
+    fn used_elsewhere(
+        &self,
+        path: &StorePath,
+        own_roots: &Path,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }

@@ -36,6 +36,7 @@ fn entry(path: &str) -> ManifestEntry {
         nar_size: 4,
         references: vec![],
         deriver: None,
+        latest: true,
     }
 }
 

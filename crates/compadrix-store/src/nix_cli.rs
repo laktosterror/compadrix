@@ -234,11 +234,69 @@ impl Store for NixCli {
             }),
         }
     }
+
+    async fn used_elsewhere(&self, path: &StorePath, own_roots: &Path) -> Result<bool, StoreError> {
+        const CMD: &str = "nix-store --query --roots";
+        let output = Command::new("nix-store")
+            .args(["--query", "--roots"])
+            .arg(path.to_string())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| StoreError::Spawn(CMD, e))?;
+        if !output.status.success() {
+            return Err(StoreError::Command {
+                command: CMD,
+                stderr: "could not list the roots".into(),
+            });
+        }
+        Ok(lasting_root_outside(
+            &String::from_utf8_lossy(&output.stdout),
+            own_roots,
+        ))
+    }
+}
+
+/// Whether the output of `nix-store --query --roots` (lines of
+/// `root -> path`) names a lasting root outside `own`. Roots that only
+/// exist while a process runs do not count. A root this user may not see
+/// is shown as `{censored}`; it exists, so it counts.
+fn lasting_root_outside(listing: &str, own: &Path) -> bool {
+    listing
+        .lines()
+        .filter_map(|line| line.split(" -> ").next())
+        .any(|root| {
+            let passing = root.starts_with("/proc/")
+                || root.starts_with("{temp:")
+                || root.starts_with("{lsof}")
+                || root.starts_with("{memory:");
+            !passing && !Path::new(root).starts_with(own)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_lasting_roots_from_our_own_and_passing_ones() {
+        let own = Path::new("/var/lib/compadrix/replicas");
+        let ours =
+            "/var/lib/compadrix/replicas/cpx1abc/xyz-myapp-1.2 -> /nix/store/xyz-myapp-1.2\n";
+        let passing =
+            "/proc/123/fd/4 -> /nix/store/xyz-myapp-1.2\n{temp:99} -> /nix/store/xyz-myapp-1.2\n";
+        assert!(!lasting_root_outside(ours, own));
+        assert!(!lasting_root_outside(&format!("{ours}{passing}"), own));
+        let system = "/nix/var/nix/profiles/system-42-link -> /nix/store/xyz-myapp-1.2\n";
+        assert!(lasting_root_outside(&format!("{ours}{system}"), own));
+        assert!(lasting_root_outside(
+            "{censored} -> /nix/store/xyz-myapp-1.2\n",
+            own
+        ));
+        assert!(!lasting_root_outside("", own));
+    }
 
     #[test]
     fn parses_format_1() {

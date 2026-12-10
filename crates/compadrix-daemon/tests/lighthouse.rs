@@ -125,7 +125,11 @@ async fn retry_verify(client: &Node, url: &str, key: &NodeIdentity) -> Result<()
     let mut last = NetError::Timeout("never tried");
     for _ in 0..10 {
         match client.verify_lighthouse(url, key).await {
-            Ok(()) => return Ok(()),
+            Ok(version) => {
+                // The lighthouse says which version it runs.
+                assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+                return Ok(());
+            }
             Err(e @ (NetError::Untrusted | NetError::Handshake(_))) => return Err(e),
             Err(e) => {
                 last = e;
@@ -274,7 +278,7 @@ async fn tls_lighthouse_with_hybrid_key_exchange() {
     };
     let lh = lighthouse::spawn(&config, &dir.0).await.unwrap();
     // HTTPS through the metering proxy. Nodes offer only hybrid post-quantum
-    // groups (see kx_fallback.rs for which one is negotiated).
+    // group (see kx.rs).
     let url = format!("https://{}", lh.https_addr().unwrap());
     let (pub_secret, cli_secret) = secrets();
 

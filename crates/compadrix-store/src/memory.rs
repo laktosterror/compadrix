@@ -17,6 +17,7 @@ pub struct MemoryStore {
     upstream: Mutex<HashSet<StorePath>>,
     roots: Mutex<HashSet<StorePath>>,
     replicated: Mutex<HashSet<StorePath>>,
+    used: Mutex<HashSet<StorePath>>,
 }
 
 impl MemoryStore {
@@ -42,6 +43,13 @@ impl MemoryStore {
     }
 
     /// Paths that currently have a GC root.
+    /// Pretend something else on the machine now uses `path`.
+    pub fn mark_used(&self, path: &StorePath) {
+        if let Ok(mut used) = self.used.lock() {
+            used.insert(path.clone());
+        }
+    }
+
     #[must_use]
     pub fn roots(&self) -> HashSet<StorePath> {
         self.roots.lock().map(|r| r.clone()).unwrap_or_default()
@@ -123,5 +131,9 @@ impl Store for MemoryStore {
 
     async fn available_in(&self, _cache_url: &str, path: &StorePath) -> Result<bool, StoreError> {
         Ok(self.upstream.lock().is_ok_and(|u| u.contains(path)))
+    }
+
+    async fn used_elsewhere(&self, path: &StorePath, _own: &Path) -> Result<bool, StoreError> {
+        Ok(self.used.lock().is_ok_and(|u| u.contains(path)))
     }
 }

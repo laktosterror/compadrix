@@ -1,4 +1,4 @@
-//! Transport for compadrix: iroh QUIC with an X25519 + ML-KEM-1024 key
+//! Transport for compadrix: iroh QUIC with the X25519MLKEM768 key
 //! exchange, a hybrid Ed25519 + ML-DSA-87 handshake bound to the TLS
 //! session, and a small request/response protocol.
 
@@ -19,7 +19,7 @@ use compadrix_core::{
 use rustls::crypto::CryptoProvider;
 use tokio::io::AsyncRead;
 
-pub use node::{Node, NodeConfig, PathInfo, PeerConn, RelaySpec, RelayState, Role};
+pub use node::{Node, NodeConfig, PathInfo, PeerConn, Reach, RelaySpec, RelayState, Role};
 pub use rpc::Handler;
 
 /// A stream of NAR bytes.
@@ -36,6 +36,12 @@ pub enum NetError {
     Untrusted,
     #[error("handshake failed: {0}")]
     Handshake(String),
+    /// A trusted member that speaks another protocol version.
+    #[error("incompatible version: {}", describe_incompatible(.software.as_deref(), *.protocol))]
+    Incompatible {
+        software: Option<String>,
+        protocol: u16,
+    },
     #[error("stream error: {0}")]
     Stream(String),
     #[error("frame too large ({got} > {max} bytes)")]
@@ -51,19 +57,14 @@ pub enum NetError {
 }
 
 /// The TLS provider used for every connection: ring primitives with only
-/// hybrid post-quantum key exchange. X25519 + ML-KEM-1024 is preferred, so two
-/// compadrix ends always use it; the standard X25519MLKEM768 follows as a
-/// fallback for peers without the private group. There is no classical-only
-/// group, so a connection is post-quantum or fails.
+/// the standard hybrid post-quantum key exchange, X25519MLKEM768. There is
+/// no other group, classical or not, so a connection uses it or fails.
 #[must_use]
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     // ring has no built-in post-quantum groups; we supply our own below.
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![
-        compadrix_crypto::kx::X25519_MLKEM1024,
-        compadrix_crypto::kx::X25519_MLKEM768,
-    ];
+    provider.kx_groups = vec![compadrix_crypto::kx::X25519_MLKEM768];
     Arc::new(provider)
 }
 
@@ -80,4 +81,38 @@ pub fn verify_announcement(announcement: &Announcement) -> Result<Manifest, NetE
     )
     .map_err(|e| NetError::Manifest(e.to_string()))?;
     Manifest::decode(&announcement.manifest.bytes).map_err(|e| NetError::Manifest(e.to_string()))
+}
+
+/// What a member said it runs when it said hello.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerVersion {
+    /// Its compadrix version, if it said (1.8 and later do).
+    pub software: Option<String>,
+    /// The protocol version it speaks.
+    pub protocol: u16,
+}
+
+impl PeerVersion {
+    /// Whether it speaks the same protocol as this build.
+    #[must_use]
+    pub const fn compatible(&self) -> bool {
+        self.protocol == compadrix_core::wire::PROTOCOL_VERSION
+    }
+}
+
+fn describe_incompatible(software: Option<&str>, protocol: u16) -> String {
+    let ours = compadrix_core::wire::PROTOCOL_VERSION;
+    let theirs = software.map_or_else(
+        || {
+            if protocol < ours {
+                "an older compadrix".to_owned()
+            } else {
+                "another compadrix".to_owned()
+            }
+        },
+        |v| format!("compadrix {v}"),
+    );
+    format!(
+        "it runs {theirs} (protocol {protocol}), this machine speaks protocol {ours}; update all members together"
+    )
 }

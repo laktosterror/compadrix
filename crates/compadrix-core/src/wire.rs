@@ -1,4 +1,8 @@
-//! Wire messages for ALPN `compadrix/0`.
+//! Wire messages for ALPN `compadrix/1`.
+//!
+//! The ALPN names the transport and stays the same, so members of any
+//! version can say hello. Whether they can work together is decided by
+//! [`PROTOCOL_VERSION`] in the hello.
 //!
 //! Every message is a postcard-encoded value in a `u32` little-endian
 //! length-prefixed frame. The first bidirectional stream of a connection
@@ -10,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::store_path::StoreHash;
 
 pub const ALPN: &[u8] = b"compadrix/1";
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// TLS exporter label used to bind the hybrid handshake to the session.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-compadrix-v1";

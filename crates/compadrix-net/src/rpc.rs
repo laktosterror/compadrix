@@ -30,6 +30,11 @@ pub trait Handler: Send + Sync + 'static {
     /// `from` says its list of published builds changed. Must return
     /// quickly; any follow-up work happens in the background.
     fn notified(&self, from: NodeIdentity) -> impl Future<Output = ()> + Send;
+
+    /// `from` connected to this node. Must return quickly.
+    fn connected(&self, _from: NodeIdentity) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// Serve requests from an authenticated peer until the connection closes.

@@ -254,6 +254,7 @@ fn grid(out: &mut String, header: &[&str], rows: &[GridRow], min_widths: &[usize
 struct LighthouseView {
     name: String,
     key: Option<String>,
+    version: Option<String>,
     relay: String,
     relay_tone: Tone,
     identity: String,
@@ -301,6 +302,7 @@ fn lighthouse_view(l: &Value) -> LighthouseView {
     LighthouseView {
         name,
         key: str_of(l, "key").map(short_key),
+        version: str_of(l, "version").map(str::to_owned),
         relay,
         relay_tone,
         identity,
@@ -315,6 +317,8 @@ fn lighthouse_view(l: &Value) -> LighthouseView {
 struct MemberView {
     name: String,
     key: String,
+    /// What goes in the version column, and whether it is a problem.
+    version: Option<String>,
     connected: bool,
     /// `direct 192.168.0.5:37516`, `relay vps`, or why not connected.
     path: String,
@@ -338,6 +342,18 @@ fn member_view(m: &Value) -> MemberView {
             _ => "connecting".to_owned(),
         };
         (path, None)
+    } else if bool_of(m, "incompatible") == Some(true) {
+        // The two said hello and cannot work together; no retry fixes it.
+        let runs = str_of(m, "version").map_or_else(
+            || "a compadrix version".to_owned(),
+            |v| format!("compadrix {v}"),
+        );
+        (
+            "incompatible".to_owned(),
+            Some(format!(
+                "member {name} runs {runs} that cannot work with this one: update all members together"
+            )),
+        )
     } else if let Some(err) = str_of(m, "last_error") {
         let ago = u64_of(m, "last_attempt_secs_ago")
             .map_or_else(String::new, |s| format!(" {} ago", duration(s)));
@@ -351,6 +367,7 @@ fn member_view(m: &Value) -> MemberView {
     MemberView {
         name,
         key: str_of(m, "identity").map_or_else(|| "-".to_owned(), short_key),
+        version: member_version(m),
         connected,
         path,
         rtt: u64_of(m, "rtt_ms"),
@@ -368,8 +385,123 @@ struct MachineView {
     addresses: String,
     peer_port: Option<u64>,
     publishing: String,
+    /// Copies of other members' builds held here; `None` when there are none.
+    copies: Option<String>,
     asked: Option<String>,
     note: Option<String>,
+}
+
+/// The REACH block: what this machine found out about its own network,
+/// and what that means for direct connections. Each line is a label, its
+/// text, and for the verdict a mark.
+fn reach_lines(status: &Value) -> Vec<(&'static str, String, Option<Tone>)> {
+    let Some(reach) = status.get("reach") else {
+        return Vec::new();
+    };
+    let flag = |key: &str| bool_of(reach, key);
+    let has_lighthouse = !list_of(status, "lighthouses").is_empty();
+    let checked = flag("checked") == Some(true);
+    let (udp_v4, udp_v6) = (flag("udp_v4") == Some(true), flag("udp_v6") == Some(true));
+    let unknown = if has_lighthouse {
+        "not checked yet"
+    } else {
+        "not checked: no lighthouse configured"
+    };
+    let public = |key: &str, udp: bool| match str_of(reach, key) {
+        Some(addr) => addr.to_owned(),
+        None if !checked => unknown.to_owned(),
+        None if udp => "none found".to_owned(),
+        None => "none: no answer from a lighthouse over UDP".to_owned(),
+    };
+    let varies = flag("address_varies");
+    let router = match varies {
+        _ if !checked => unknown.to_owned(),
+        Some(true) => "shows a different address to each lighthouse".to_owned(),
+        Some(false) => "shows the same address to every lighthouse".to_owned(),
+        None => "cannot tell with one lighthouse".to_owned(),
+    };
+    let local = list_of(reach, "local_discovery")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let local = if local.is_empty() {
+        "local discovery (mDNS) is off or has no usable interface".to_owned()
+    } else {
+        format!("mDNS on {}", local.join(", "))
+    };
+    let (verdict, tone) = if !has_lighthouse {
+        (
+            "only members on this network, or with configured addresses, can be reached",
+            Tone::Dim,
+        )
+    } else if !checked {
+        ("not known yet", Tone::Dim)
+    } else if !udp_v4 && !udp_v6 {
+        (
+            "outgoing UDP looks blocked: members beyond this network are reached via relay only",
+            Tone::Bad,
+        )
+    } else if flag("captive_portal") == Some(true) {
+        (
+            "a sign-in page (captive portal) seems to intercept traffic",
+            Tone::Warn,
+        )
+    } else if str_of(reach, "public_v6").is_some() {
+        (
+            "direct connections should work (IPv6 needs no hole punching)",
+            Tone::Good,
+        )
+    } else if varies == Some(true) {
+        (
+            "difficult NAT: direct only to members with IPv6, a forwarded port or a mapped port",
+            Tone::Warn,
+        )
+    } else {
+        ("direct connections should work", Tone::Good)
+    };
+    vec![
+        ("public IPv4", public("public_v4", udp_v4), None),
+        ("public IPv6", public("public_v6", udp_v6), None),
+        ("router", router, None),
+        ("local network", local, None),
+        ("verdict", verdict.to_owned(), Some(tone)),
+    ]
+}
+
+fn write_reach(out: &mut String, status: &Value, indent: &str, style: Style) {
+    for (label, text, tone) in reach_lines(status) {
+        let mark = tone.map_or_else(String::new, |t| format!("{} ", style.mark(t)));
+        let _ = writeln!(out, "{indent}{label:<13} {mark}{text}");
+    }
+}
+
+/// `2 (1 in use: myapp-1.2 from desktop · 1 held: mytool-0.3 from desktop)`.
+fn copies_line(status: &Value) -> Option<String> {
+    let copies = list_of(status, "copies");
+    if copies.is_empty() {
+        return None;
+    }
+    let named = |in_use: bool| -> Vec<String> {
+        copies
+            .iter()
+            .filter(|c| bool_of(c, "in_use").unwrap_or(false) == in_use)
+            .map(|c| {
+                format!(
+                    "{} from {}",
+                    str_of(c, "build").unwrap_or("?"),
+                    str_of(c, "from").unwrap_or("?")
+                )
+            })
+            .collect()
+    };
+    let parts: Vec<String> = [(true, "in use"), (false, "held")]
+        .into_iter()
+        .filter_map(|(in_use, label)| {
+            let names = named(in_use);
+            (!names.is_empty()).then(|| format!("{} {label}: {}", names.len(), names.join(", ")))
+        })
+        .collect();
+    Some(format!("{} ({})", copies.len(), parts.join(" · ")))
 }
 
 fn machine_view(status: &Value, lighthouse_up: bool) -> MachineView {
@@ -431,13 +563,43 @@ fn machine_view(status: &Value, lighthouse_up: bool) -> MachineView {
         addresses,
         peer_port: net.and_then(|n| u64_of(n, "peer_port")),
         publishing,
+        copies: copies_line(status),
         asked,
         note,
     }
 }
 
+/// A member's version as shown: what it said, marked when the two cannot
+/// work together. A member too old to say is described instead.
+fn member_version(m: &Value) -> Option<String> {
+    let said = str_of(m, "version");
+    if bool_of(m, "incompatible") != Some(true) {
+        return said.map(str::to_owned);
+    }
+    let shown = said.unwrap_or(if bool_of(m, "older") == Some(true) {
+        "older"
+    } else {
+        "other"
+    });
+    Some(format!("{shown} (incompatible)"))
+}
+
+/// The version column: what the other side said it runs. A member on
+/// another version than this machine stands out, since members are meant to
+/// be updated together; for a lighthouse it does not matter.
+fn version_cell(version: Option<&str>, own: Option<&str>, compare: bool) -> Cell {
+    match version {
+        None => toned("-", Tone::Dim),
+        Some(v) if v.ends_with("(incompatible)") => toned(v, Tone::Bad),
+        Some(v) if compare && own.is_some_and(|own| own != v) => toned(v, Tone::Warn),
+        Some(v) => cell(v),
+    }
+}
+
 /// Everything the two layouts show, gathered once.
 struct View {
+    /// The version of the daemon that answered.
+    own_version: Option<String>,
     lighthouses: Vec<LighthouseView>,
     members: Vec<MemberView>,
     machine: MachineView,
@@ -464,6 +626,7 @@ fn view(status: &Value) -> View {
     let healthy = lighthouses.iter().all(|l| l.fine)
         && (members.is_empty() || members.iter().any(|m| m.connected));
     View {
+        own_version: str_of(status, "version").map(str::to_owned),
         lighthouses,
         members,
         machine,
@@ -533,6 +696,7 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
                 vec![
                     cell(&m.name),
                     toned(&m.key, Tone::Dim),
+                    version_cell(m.version.as_deref(), view.own_version.as_deref(), true),
                     if m.connected {
                         toned("connected", Tone::Good)
                     } else {
@@ -561,6 +725,7 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
             &[
                 "MEMBER",
                 "KEY",
+                "VERSION",
                 "STATE",
                 "PATH",
                 "RTT",
@@ -585,6 +750,7 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
                         l.key.clone().unwrap_or_else(|| "not pinned".to_owned()),
                         Tone::Dim,
                     ),
+                    version_cell(l.version.as_deref(), view.own_version.as_deref(), false),
                     toned(&l.relay, l.relay_tone),
                     toned(&l.identity, l.identity_tone),
                 ]
@@ -592,7 +758,7 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
             .collect();
         table(
             &mut out,
-            &["LIGHTHOUSE", "KEY", "RELAY", "IDENTITY"],
+            &["LIGHTHOUSE", "KEY", "VERSION", "RELAY", "IDENTITY"],
             &rows,
             style,
         );
@@ -608,8 +774,16 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
         .map_or_else(String::new, |p| format!(" · UDP {p}"));
     let _ = writeln!(out, "addresses   {}{port}", view.machine.addresses);
     let _ = writeln!(out, "publishing  {}", view.machine.publishing);
+    if let Some(copies) = &view.machine.copies {
+        let _ = writeln!(out, "copies      {copies}");
+    }
     if let Some(asked) = &view.machine.asked {
         let _ = writeln!(out, "            {}", style.tone(Tone::Dim, asked));
+    }
+
+    if status.get("reach").is_some() {
+        let _ = writeln!(out, "\n{}", style.head("REACH"));
+        write_reach(&mut out, status, "", style);
     }
 
     if !view.notes.is_empty() {
@@ -654,6 +828,16 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
             .chain(view.members.iter().map(|m| m.key.chars().count()))
             .max()
             .unwrap_or(0),
+        view.lighthouses
+            .iter()
+            .map(|l| l.version.as_deref().map_or(1, |v| v.chars().count()))
+            .chain(
+                view.members
+                    .iter()
+                    .map(|m| m.version.as_deref().map_or(1, |v| v.chars().count())),
+            )
+            .max()
+            .unwrap_or(0),
     ];
 
     if !view.lighthouses.is_empty() {
@@ -672,6 +856,7 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
                         l.key.clone().unwrap_or_else(|| "not pinned".to_owned()),
                         Tone::Dim,
                     ),
+                    version_cell(l.version.as_deref(), view.own_version.as_deref(), false),
                     toned(&l.relay, l.relay_tone),
                     toned(&l.identity, l.identity_tone),
                 ],
@@ -680,7 +865,7 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
             .collect::<Vec<_>>();
         grid(
             &mut out,
-            &["NAME", "KEY", "RELAY", "IDENTITY"],
+            &["NAME", "KEY", "VERSION", "RELAY", "IDENTITY"],
             &rows,
             &shared,
             style,
@@ -705,6 +890,7 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
                     cells: vec![
                         cell(&m.name),
                         toned(&m.key, Tone::Dim),
+                        version_cell(m.version.as_deref(), view.own_version.as_deref(), true),
                         if m.connected {
                             cell(&m.path)
                         } else {
@@ -734,6 +920,7 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
             &[
                 "NAME",
                 "KEY",
+                "VERSION",
                 "PATH",
                 "RTT",
                 "OFFERS",
@@ -759,8 +946,16 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
         let _ = writeln!(out, "              {} {note}", style.mark(Tone::Warn));
     }
     let _ = writeln!(out, "  publishing  {}", view.machine.publishing);
+    if let Some(copies) = &view.machine.copies {
+        let _ = writeln!(out, "  copies      {copies}");
+    }
     if let Some(asked) = &view.machine.asked {
         let _ = writeln!(out, "              {}", style.tone(Tone::Dim, asked));
+    }
+
+    if status.get("reach").is_some() {
+        let _ = writeln!(out, "\n{}", style.head("Reach"));
+        write_reach(&mut out, status, "  ", style);
     }
 
     let recent = list_of(status, "recent");
@@ -868,12 +1063,12 @@ mod tests {
             "publishing": {"names": ["myapp"], "builds": 2, "by_name": {"myapp": 2}},
             "lighthouses": [
                 {"name": "vps", "url": "https://lh.example.net", "key": LH, "connected": true,
-                 "home_relay": true, "identity": "verified"},
+                 "home_relay": true, "identity": "verified", "version": "1.5.2"},
                 {"name": "home", "url": "https://lh2.example.net", "connected": false,
                  "home_relay": false, "identity": "not pinned"}
             ],
             "members": [
-                {"name": "work-laptop", "identity": OTHER, "connected": true, "path": "relay",
+                {"name": "work-laptop", "identity": OTHER, "version": "1.6.0", "connected": true, "path": "relay",
                  "via": "vps", "rtt_ms": 37, "offers": 9, "publishes": 9, "accepted": 1,
                  "accept": ["myapp"]}
             ],
@@ -905,6 +1100,104 @@ mod tests {
     }
 
     #[test]
+    fn a_member_on_another_protocol_is_marked_incompatible() {
+        let mut status = healthy();
+        status["members"] = serde_json::json!([
+            {"name": "work-laptop", "identity": OTHER, "version": "1.9.0", "incompatible": true,
+             "connected": false, "last_error": "incompatible version", "accept": ["myapp"],
+             "accepted": 0, "offers": 0, "publishes": 0},
+            {"name": "old-box", "identity": LH, "incompatible": true, "older": true,
+             "connected": false, "accept": [], "accepted": 0, "offers": 0, "publishes": 0}
+        ]);
+        let (text, ok) = render(&status, plain());
+        assert!(!ok, "no member can be worked with");
+        assert!(text.contains("1.9.0 (incompatible)"), "{text}");
+        assert!(text.contains("older (incompatible)"), "{text}");
+        assert!(
+            text.contains("▲ member work-laptop runs compadrix 1.9.0 that cannot work with this one: update all members together"),
+            "{text}"
+        );
+        let (live, _) = render_live(&status, plain());
+        assert!(live.contains("1.9.0 (incompatible)"), "{live}");
+    }
+
+    #[test]
+    fn copies_say_which_are_in_use() {
+        let mut status = healthy();
+        status["copies"] = serde_json::json!([
+            {"build": "myapp-1.2", "from": "work-laptop", "in_use": true},
+            {"build": "mytool-0.3", "from": "work-laptop", "in_use": false}
+        ]);
+        let (text, _) = render(&status, plain());
+        assert!(
+            text.contains("copies      2 (1 in use: myapp-1.2 from work-laptop · 1 held: mytool-0.3 from work-laptop)"),
+            "{text}"
+        );
+        // Nothing is said when there are none.
+        assert!(!render(&healthy(), plain()).0.contains("copies"));
+    }
+
+    #[test]
+    fn reach_says_why_direct_connections_may_fail() {
+        let with = |reach: Value| {
+            let mut status = healthy();
+            status["reach"] = reach;
+            render(&status, plain()).0
+        };
+        let fine = with(serde_json::json!({
+            "checked": true, "udp_v4": true, "udp_v6": false,
+            "public_v4": "203.0.113.25:37516", "address_varies": false,
+            "local_discovery": ["192.168.1.42"]
+        }));
+        assert!(fine.contains("REACH\n"), "{fine}");
+        assert!(fine.contains("public IPv4   203.0.113.25:37516"), "{fine}");
+        assert!(
+            fine.contains("public IPv6   none: no answer from a lighthouse over UDP"),
+            "{fine}"
+        );
+        assert!(
+            fine.contains("router        shows the same address to every lighthouse"),
+            "{fine}"
+        );
+        assert!(
+            fine.contains("local network mDNS on 192.168.1.42"),
+            "{fine}"
+        );
+        assert!(
+            fine.contains("verdict       ● direct connections should work"),
+            "{fine}"
+        );
+
+        let blocked = with(serde_json::json!({
+            "checked": true, "udp_v4": false, "udp_v6": false, "local_discovery": []
+        }));
+        assert!(
+            blocked.contains("verdict       ✕ outgoing UDP looks blocked"),
+            "{blocked}"
+        );
+        assert!(
+            blocked.contains("router        cannot tell with one lighthouse"),
+            "{blocked}"
+        );
+
+        let hard = with(serde_json::json!({
+            "checked": true, "udp_v4": true, "udp_v6": false,
+            "public_v4": "198.51.100.9:41022", "address_varies": true, "local_discovery": []
+        }));
+        assert!(hard.contains("verdict       ▲ difficult NAT"), "{hard}");
+
+        // The live view carries the same block; an old daemon has none.
+        let mut status = healthy();
+        status["reach"] = serde_json::json!({"checked": false, "local_discovery": []});
+        assert!(
+            render_live(&status, plain())
+                .0
+                .contains("Reach\n  public IPv4   not checked yet")
+        );
+        assert!(!render(&healthy(), plain()).0.contains("REACH"));
+    }
+
+    #[test]
     fn short_keys_keep_both_ends() {
         assert_eq!(short_key(ME), "cpx1rpultt…hajshy");
         assert_eq!(short_key("short"), "short");
@@ -923,7 +1216,7 @@ mod tests {
         assert!(text.contains("MEMBER       KEY"), "{text}");
         assert!(
             text.contains(&format!(
-                "work-laptop  {}  connected  relay vps  37 ms",
+                "work-laptop  {}  1.6.0    connected  relay vps  37 ms",
                 short_key(OTHER)
             )),
             "{text}"
@@ -931,13 +1224,13 @@ mod tests {
         assert!(text.contains("1 (myapp)"));
         assert!(
             text.contains(&format!(
-                "vps         {}  connected, home  verified",
+                "vps         {}  1.5.2    connected, home  verified",
                 short_key(LH)
             )),
             "{text}"
         );
         assert!(
-            text.contains("home        not pinned         standby          not pinned"),
+            text.contains("home        not pinned         -        standby          not pinned"),
             "{text}"
         );
         assert!(text.contains(
@@ -983,23 +1276,23 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "● vps          {}  connected, home  verified",
+                "● vps          {}  1.5.2    connected, home  verified",
                 short_key(LH)
             )),
             "{text}"
         );
         assert!(
-            text.contains("    NAME         KEY                RELAY            IDENTITY"),
+            text.contains("    NAME         KEY                VERSION  RELAY            IDENTITY"),
             "{text}"
         );
         assert!(
-            text.contains("○ home         not pinned         standby          not pinned"),
+            text.contains("○ home         not pinned         -        standby          not pinned"),
             "{text}"
         );
-        assert!(text.contains("    NAME         KEY                PATH       RTT    OFFERS  PUBLISHES  ACCEPTED HERE"), "{text}");
+        assert!(text.contains("    NAME         KEY                VERSION  PATH       RTT    OFFERS  PUBLISHES  ACCEPTED HERE"), "{text}");
         assert!(
             text.contains(&format!(
-                "● work-laptop  {}  relay vps  37 ms  9       9          1 (myapp)",
+                "● work-laptop  {}  1.6.0    relay vps  37 ms  9       9          1 (myapp)",
                 short_key(OTHER)
             )),
             "{text}"

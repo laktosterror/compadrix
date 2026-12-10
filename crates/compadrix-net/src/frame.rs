@@ -10,13 +10,19 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let bytes = postcard::to_stdvec(msg)?;
+    write_bytes(w, &postcard::to_stdvec(msg)?).await
+}
+
+pub(crate) async fn write_bytes<W>(w: &mut W, bytes: &[u8]) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = u32::try_from(bytes.len()).map_err(|_| NetError::FrameTooLarge {
         got: bytes.len(),
         max: u32::MAX as usize,
     })?;
     w.write_all(&len.to_le_bytes()).await?;
-    w.write_all(&bytes).await?;
+    w.write_all(bytes).await?;
     Ok(())
 }
 
@@ -24,6 +30,13 @@ pub(crate) async fn read<R, T>(r: &mut R, max: usize) -> Result<T, NetError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
+{
+    Ok(postcard::from_bytes(&read_bytes(r, max).await?)?)
+}
+
+pub(crate) async fn read_bytes<R>(r: &mut R, max: usize) -> Result<Vec<u8>, NetError>
+where
+    R: AsyncRead + Unpin,
 {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
@@ -33,7 +46,7 @@ where
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    Ok(postcard::from_bytes(&buf)?)
+    Ok(buf)
 }
 
 #[cfg(test)]

@@ -31,8 +31,9 @@ Do not guess these. Get an answer for each before you start.
 
 - NixOS with flakes on every member. A nix-darwin module exists but has never
   been run; treat macOS as unsupported.
-- All members must run the same compadrix revision. The peer protocol is
-  versioned and members of different versions do not talk to each other.
+- All members should run the same compadrix release. Members whose protocol
+  versions differ do not work together; `compadrix status` then shows the
+  other one's version followed by `(incompatible)`.
 - For a build made on one machine to be usable on another, both must evaluate
   the package to the **same store path**: same source revision, same nixpkgs,
   same architecture. Hosts that share one `flake.lock` get this for free.
@@ -172,6 +173,8 @@ $ nix config show | grep -E '^(substituters|trusted-public-keys)'
 $ compadrix status
 # Lighthouses: "relay  connected (home relay)" and "identity  verified"
 # Members: every other member, "connected" for those that are up
+# VERSION: what each member and lighthouse runs; "(incompatible)" after a
+#   member's version means the two cannot work together until both are updated
 # Exit status 0; 2 means something needs attention (the output says what).
 # `compadrix status --json` gives the same as JSON.
 ```
@@ -202,7 +205,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | Looking for the lighthouse's log | The lighthouse runs as `compadrix-lighthouse.service` (`journalctl -u compadrix-lighthouse`); the member is `compadrix.service`. |
 | Lighthouse identity is not `verified` | `compadrix status` says why after the identity state, and the journal logs the same text once when the check first fails and again whenever the reason changes. On the lighthouse, the journal says `identity service ready` once members can verify it. |
 | Lighthouse shows `relay  connected` but `identity  no answer` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
-| Lighthouse is behind a reverse proxy and unreachable | Members offer only hybrid post-quantum key exchange: X25519 + ML-KEM-1024, then the standard X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
+| Lighthouse is behind a reverse proxy and unreachable | Members offer one key exchange only, the standard post-quantum hybrid X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
 | Nix builds instead of fetching | The two machines want different store paths (compare `outPath`), the name is missing from `publish` or `accept`, or the publisher has not built it yet. |
 | It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
 | The journal says `could not publish … cannot open connection to remote store` | The Nix daemon turned the `compadrix` user away. The module adds it to `extra-allowed-users`; check that nothing overrides that on a host with a restricted `allowed-users`. |
