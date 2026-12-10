@@ -158,7 +158,8 @@ Deploy all members again.
 For a lighthouse on a machine that is not NixOS. Members are unaffected:
 they pin and use it like any other lighthouse.
 
-The image is published for every release:
+The image is published for every release, for x86_64 and arm64; a pull
+picks the right one for the machine:
 
 ```console
 $ docker pull ghcr.io/laktosterror/compadrix-lighthouse:latest

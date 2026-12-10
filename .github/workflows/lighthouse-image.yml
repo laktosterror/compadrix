@@ -1,5 +1,5 @@
-# Builds the lighthouse container image with Nix and publishes it to the
-# GitHub container registry, for every version tag.
+# Builds the lighthouse container image with Nix, for x86_64 and arm64, and
+# publishes it to the GitHub container registry for every version tag.
 name: lighthouse image
 
 on:
@@ -12,17 +12,47 @@ permissions:
   packages: write
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: cachix/install-nix-action@v31
 
       - name: Build the image
         run: nix build .#lighthouse-image --print-build-logs
 
-      - name: Publish to ghcr.io
+      - name: Publish the ${{ matrix.arch }} image
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(nix eval --raw .#lighthouse-image.imageTag)
+          image="ghcr.io/${OWNER,,}/compadrix-lighthouse"
+          nix run nixpkgs#skopeo -- copy \
+            --dest-creds "$REGISTRY_USER:$REGISTRY_PASSWORD" \
+            "docker-archive:result" "docker://$image:$version-$ARCH"
+
+  # One name for both: `docker pull` picks the image for its own machine.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Join the images under the version and `latest`
         env:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -30,9 +60,10 @@ jobs:
         run: |
           version=$(nix eval --raw .#lighthouse-image.imageTag)
           image="ghcr.io/${OWNER,,}/compadrix-lighthouse"
+          echo "$REGISTRY_PASSWORD" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
           for tag in "$version" latest; do
-            nix run nixpkgs#skopeo -- copy \
-              --dest-creds "$REGISTRY_USER:$REGISTRY_PASSWORD" \
-              "docker-archive:result" "docker://$image:$tag"
+            docker buildx imagetools create -t "$image:$tag" \
+              "$image:$version-amd64" "$image:$version-arm64"
           done
-          echo "Published $image:$version" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$image:$version"
+          echo "Published $image:$version for amd64 and arm64" >> "$GITHUB_STEP_SUMMARY"
