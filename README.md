@@ -36,7 +36,9 @@ See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
 | **Member** | Fetches builds, re-shares what it holds, and publishes its own builds of the packages it names. |
 | **Lighthouse** | Lets members reach each other across networks. Needs a public address; knows nothing about the members. |
 
-A machine can be either or both. A group can have several lighthouses.
+A machine can be either or both. A group can have several lighthouses. A
+lighthouse also comes as a container image, for hosts that are not NixOS:
+`ghcr.io/laktosterror/compadrix-lighthouse` (see [HANDOVER.md](HANDOVER.md)).
 
 ## Quick start (NixOS)
 
@@ -203,8 +205,9 @@ separate build (`compadrix-deps`) that is shared too.
 
 ## Not tested outside a VM
 
-Hole punching through a real NAT, local discovery on a real network,
-Let's Encrypt certificates on a lighthouse, and the nix-darwin module.
+Hole punching through a real NAT, local discovery on a real network, and
+the nix-darwin module. Certificates are tested against a local test
+authority, not against Let's Encrypt itself.
 
 ## Areas to explore
 

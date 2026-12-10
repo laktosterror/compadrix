@@ -153,6 +153,41 @@ Every name in a machine's `publish` list should appear in that machine's
 
 Deploy all members again.
 
+## A lighthouse in a container
+
+For a lighthouse on a machine that is not NixOS. Members are unaffected:
+they pin and use it like any other lighthouse.
+
+The image is published for every release:
+
+```console
+$ docker pull ghcr.io/laktosterror/compadrix-lighthouse:latest
+```
+
+or built from the flake: `nix build .#lighthouse-image`, then
+`docker load < result`. Podman works the same way.
+
+```console
+$ docker run -d --name lighthouse --restart unless-stopped \
+    -p 443:8443/tcp -p 7842:7842/udp \
+    -v compadrix-lighthouse:/data \
+    -v /etc/letsencrypt/live/lh.example.net:/certs:ro \
+    ghcr.io/laktosterror/compadrix-lighthouse:latest
+
+$ docker exec lighthouse compadrix identity
+cpx1…          # what members pin as lighthouses.<name>.key
+```
+
+- `/data` holds the lighthouse's identity. Keep it on a volume: a new
+  identity means every member has to pin a new key.
+- `/certs` must contain `fullchain.pem` and `key.pem` for the lighthouse's
+  DNS name, readable by uid 1000. The container does not obtain or renew
+  certificates. Restart it after a renewal so it loads the new one.
+- TCP 443 and UDP 7842 must reach it from the internet.
+- To set a token, a quota or other ports, mount your own file over
+  `/etc/compadrix/lighthouse.json`. It takes the same settings the NixOS
+  module writes.
+
 ## Verify
 
 Run these on each member. Stop and report if any step fails.

@@ -32,6 +32,12 @@
           # itself lets other machines skip compiling them.
           compadrix-deps = built.cargoArtifacts;
         }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # A lighthouse as a container image, for hosts that are not NixOS.
+          lighthouse-image = pkgs.callPackage ./nix/lighthouse-image.nix {
+            compadrix = built.package;
+          };
+        }
       );
 
       checks = forAllSystems (
@@ -47,6 +53,8 @@
           # Needs KVM to run in reasonable time.
           vm = import ./nix/vm-test.nix { inherit self pkgs; };
           vm-mdns = import ./nix/vm-test-mdns.nix { inherit self pkgs; };
+          vm-acme = import ./nix/vm-test-acme.nix { inherit self pkgs; };
+          vm-container = import ./nix/vm-test-container.nix { inherit self pkgs; };
         }
       );
 

@@ -1,0 +1,38 @@
+# Builds the lighthouse container image with Nix and publishes it to the
+# GitHub container registry, for every version tag.
+name: lighthouse image
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build the image
+        run: nix build .#lighthouse-image --print-build-logs
+
+      - name: Publish to ghcr.io
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          version=$(nix eval --raw .#lighthouse-image.imageTag)
+          image="ghcr.io/${OWNER,,}/compadrix-lighthouse"
+          for tag in "$version" latest; do
+            nix run nixpkgs#skopeo -- copy \
+              --dest-creds "$REGISTRY_USER:$REGISTRY_PASSWORD" \
+              "docker-archive:result" "docker://$image:$tag"
+          done
+          echo "Published $image:$version" >> "$GITHUB_STEP_SUMMARY"
