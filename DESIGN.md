@@ -206,7 +206,11 @@ by another member.
 ## Finding each other
 
 1. Known addresses from `members.<name>.addrs`, if any.
-2. mDNS on the local network.
+2. mDNS on the local network. It runs over IPv4 on every interface that is
+   up and can carry multicast (not loopback, not tunnels), whatever the
+   default route is, and the interfaces are looked at again every 15
+   seconds, so a network joined later is used. It needs UDP 5353 and the
+   peer port open on both sides; `openFirewall` does that.
 3. A lighthouse: both members hold a connection to it, it relays their first
    packets, and iroh then tries to establish a direct path, staying on the
    relay if that fails.
@@ -300,16 +304,18 @@ Members of different protocol versions do not talk to each other.
   The lighthouse runs without TLS in that test.
 - A second VM test with three members and no lighthouse or configured
   addresses: they find each other with mDNS and a build is copied over a
-  direct connection. A member whose firewall is shut is seen by the others
-  but reaches nobody.
+  direct connection, although the default route points at another
+  interface. A member whose firewall is shut is seen by the others but
+  reaches nobody. After a member's network goes down and comes back, a new
+  build still arrives.
 
 ## Not built or not tested
 
 - Content-addressed derivations, which would remove the need to trust a
   publisher for the paths it builds.
 - The nix-darwin module and the macOS build have never been run.
-- mDNS on a real network, and hole punching through real NAT. mDNS uses only
-  the interface the multicast route points at, so a machine whose default
-  route is a VPN does not find members on its local network.
+- mDNS on a real network, and hole punching through real NAT. mDNS does
+  not run over IPv6, so a network without IPv4 needs a lighthouse or
+  configured addresses.
 - ACME-issued certificates; lighthouse TLS is tested with a self-signed one.
 - The udev rule that starts a member when power is connected.

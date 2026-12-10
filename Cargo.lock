@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-core"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "data-encoding",
  "postcard",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-crypto"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-daemon"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -579,17 +579,19 @@ dependencies = [
 
 [[package]]
 name = "compadrix-net"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "async-compression",
  "compadrix-core",
  "compadrix-crypto",
+ "data-encoding",
  "futures-core",
  "iroh",
- "iroh-mdns-address-lookup",
+ "netdev",
  "postcard",
  "rustls",
  "serde",
+ "swarm-discovery",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -597,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "compadrix-store"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "compadrix-core",
  "data-encoding",
@@ -1697,26 +1699,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "iroh-mdns-address-lookup"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e00b132891c9cfad726fb437b62315e722949d409717b6c7dcb535e9f24112"
-dependencies = [
- "data-encoding",
- "derive_more",
- "futures-util",
- "iroh",
- "iroh-base",
- "n0-error",
- "n0-future",
- "n0-watcher",
- "swarm-discovery",
- "tokio",
- "tokio-stream",
- "tracing",
 ]
 
 [[package]]

@@ -1,5 +1,8 @@
 # Members on one local network and nothing else: no lighthouse and no
 # configured addresses, so mDNS is the only way they can find each other.
+# As in every test VM, the default route points at an isolated management
+# interface and the shared network is a second one, so this also checks
+# that mDNS does not depend on the default route.
 { self, pkgs }:
 
 let
@@ -8,6 +11,15 @@ let
     laptop = "cpx13uyxbrvqzoxotioidwjwkzvzcri2m7l6fhywbvz3gfvxl2jxjeyt4kqqscgyhxf3jhn5b5nhgjpasgeko4izivim5qrydr2c5ojgrzq";
     closed = "cpx17lj4i2v7lifuaujjkarldaxhmglln6qfq4jaxwba7revbhse7phnryawzmzpyux4nocorv72vlpbdu3d46dmxrclr3kmbfu6z34nn4i";
   };
+
+  build = name: ''
+    derivation {
+      name = "${name}";
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "echo hello from ${name} > $out" ];
+    }
+  '';
 
   member = name: {
     imports = [ self.nixosModules.default ];
@@ -25,15 +37,6 @@ let
       members.laptop.key = keys.laptop;
       members.closed.key = keys.closed;
     };
-    # mDNS goes out on the interface the multicast route points at. In a
-    # test VM the default route is an isolated management interface, so
-    # point multicast at the shared network instead.
-    networking.interfaces.eth1.ipv4.routes = [
-      {
-        address = "224.0.0.0";
-        prefixLength = 4;
-      }
-    ];
     nix.settings.substituters = pkgs.lib.mkForce [ ];
     nix.settings.narinfo-cache-negative-ttl = 0;
   };
@@ -48,14 +51,8 @@ pkgs.testers.runNixOSTest {
       upstreamCaches = [ ];
       openFirewall = true;
     };
-    environment.etc."myapp.nix".text = ''
-      derivation {
-        name = "myapp-0.1.0";
-        system = builtins.currentSystem;
-        builder = "/bin/sh";
-        args = [ "-c" "echo hello from myapp > $out" ];
-      }
-    '';
+    environment.etc."myapp.nix".text = build "myapp-0.1.0";
+    environment.etc."later.nix".text = build "myapp-0.2.0";
   };
 
   nodes.laptop = {
@@ -87,7 +84,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a build travels over the connection mDNS made"):
         out = builder.succeed("nix-build /etc/myapp.nix --no-out-link").strip()
         laptop.wait_until_succeeds(f"test -e {out}", timeout=180)
-        laptop.succeed(f"grep -q 'hello from myapp' {out}")
+        laptop.succeed(f"grep -q 'hello from myapp-0.1.0' {out}")
         status = laptop.succeed("compadrix status --json")
         print(status)
         assert '"path": "direct"' in status, "not connected directly"
@@ -104,5 +101,21 @@ pkgs.testers.runNixOSTest {
         status = closed.succeed("compadrix status --json")
         assert '"connected": true' not in status, "reached a member through a closed firewall"
         closed.fail(f"test -e {out}")
+
+    with subtest("a network that comes up later is picked up"):
+        # As when Wi-Fi joins after the daemon has started.
+        active = "journalctl -u compadrix.service | grep '(mDNS) is active on' | tail -n 1"
+        laptop.succeed(f"{active} | grep -q 192.168.1.")
+        laptop.succeed("ip link set eth1 down")
+        laptop.wait_until_succeeds(f"{active} | grep -vq 192.168.1.", timeout=60)
+        laptop.succeed("ip link set eth1 up")
+        laptop.wait_until_succeeds(f"{active} | grep -q 192.168.1.", timeout=60)
+        later = builder.succeed("nix-build /etc/later.nix --no-out-link").strip()
+        try:
+            laptop.wait_until_succeeds(f"test -e {later}", timeout=240)
+        except Exception:
+            print(laptop.succeed("compadrix status --json; ip -br addr; ip route"))
+            print(builder.succeed("compadrix status --json"))
+            raise
   '';
 }

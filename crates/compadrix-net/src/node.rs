@@ -164,12 +164,10 @@ impl Node {
         let mut mdns = None;
         if config.mdns {
             let own_id = SecretKey::from_bytes(&config.secret.ed25519_seed()).public();
-            match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(own_id) {
-                Ok(lookup) => {
-                    builder = builder.address_lookup(lookup.clone());
-                    // Subscribed before binding: members that answer
-                    // while the endpoint starts are reported only once.
-                    mdns = Some(lookup.subscribe().await);
+            match crate::lan::LanLookup::spawn(own_id) {
+                Ok((lookup, events)) => {
+                    builder = builder.address_lookup(lookup);
+                    mdns = Some(events);
                 }
                 Err(e) => warn!(error = %e, "local network discovery (mDNS) is unavailable"),
             }
@@ -446,10 +444,10 @@ async fn report_path_changes(conn: PeerConn, name: String) {
 
 /// Say which members are found on the local network, and when they go.
 async fn report_local_discoveries(
-    mut events: impl futures_core::Stream<Item = iroh_mdns_address_lookup::DiscoveryEvent> + Unpin,
+    mut events: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>,
     trusted: HashMap<NodeIdentity, String>,
 ) {
-    use iroh_mdns_address_lookup::DiscoveryEvent;
+    use crate::lan::LanEvent;
     let name_of = |id: &EndpointId| {
         trusted
             .iter()
@@ -458,17 +456,9 @@ async fn report_local_discoveries(
     };
     // What was last reported per member, to stay quiet about repeats.
     let mut seen: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
-    while let Some(event) =
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut events).poll_next(cx)).await
-    {
+    while let Some(event) = events.recv().await {
         match event {
-            DiscoveryEvent::Discovered { endpoint_info, .. } => {
-                let id = endpoint_info.endpoint_id;
-                let mut addrs: Vec<SocketAddr> = endpoint_info
-                    .to_endpoint_addr()
-                    .ip_addrs()
-                    .copied()
-                    .collect();
+            LanEvent::Found { id, mut addrs } => {
                 addrs.sort();
                 match name_of(&id) {
                     Some(name) => {
@@ -482,14 +472,13 @@ async fn report_local_discoveries(
                     ),
                 }
             }
-            DiscoveryEvent::Expired { endpoint_id } => {
-                if seen.remove(&endpoint_id).is_some()
-                    && let Some(name) = name_of(&endpoint_id)
+            LanEvent::Gone { id } => {
+                if seen.remove(&id).is_some()
+                    && let Some(name) = name_of(&id)
                 {
                     info!(member = %name, "member is no longer seen on the local network (mDNS)");
                 }
             }
-            _ => {}
         }
     }
 }

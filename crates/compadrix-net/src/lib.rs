@@ -4,6 +4,7 @@
 
 mod frame;
 mod handshake;
+mod lan;
 mod node;
 mod pin;
 mod rpc;

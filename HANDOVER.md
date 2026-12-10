@@ -92,7 +92,6 @@ machine; that is expected.
 Then read the identity of every machine, lighthouse included:
 
 ```console
-```console
 $ sudo compadrix identity                # on a member
 $ sudo compadrix identity --lighthouse   # on a lighthouse
 cpx1…
@@ -197,6 +196,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | Symptom | Likely cause |
 |---|---|
 | A member shows `not connected` | It is off or asleep, the firewall blocks UDP 37516, or (across networks) the lighthouse is unreachable. |
+| Two members on the same network connect `via relay`, or not at all without a lighthouse | Local discovery needs UDP 5353 and UDP 37516 open on **both**; set `openFirewall = true`. The journal says `local network discovery (mDNS) is active on these addresses` with the addresses in use, and `found a member on the local network (mDNS)` for each member it hears. |
 | Lighthouse shows `identity  MISMATCH` | The pinned `key` is not the lighthouse's identity. Re-read it with `compadrix identity` on the lighthouse. |
 | Lighthouse shows `relay  not connected, retrying` | This member has no live connection to the lighthouse; the line shows the last error. Right after the daemon starts this can take a while. If it persists: DNS, certificate or firewall. TCP 443 and UDP 7842 must reach it. |
 | Looking for the lighthouse's log | The lighthouse runs as `compadrix-lighthouse.service` (`journalctl -u compadrix-lighthouse`); the member is `compadrix.service`. |
