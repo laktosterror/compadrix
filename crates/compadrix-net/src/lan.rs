@@ -47,6 +47,8 @@ pub enum LanEvent {
     },
     /// A peer said goodbye.
     Gone { id: EndpointId },
+    /// The set of usable network interfaces changed.
+    NetworkChanged,
 }
 
 enum Msg {
@@ -200,6 +202,7 @@ async fn run(
                     }
                     report_interfaces(&current);
                     interfaces = current;
+                    let _ = events.try_send(LanEvent::NetworkChanged);
                 }
             }
         }

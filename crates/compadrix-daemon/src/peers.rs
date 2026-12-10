@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -26,6 +26,9 @@ use crate::{activity::Guarded, publisher::name_matches};
 const INDEX_TTL: Duration = Duration::from_secs(30);
 /// How long to leave an unreachable node alone.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How often, and how many times, a missed announcement is tried again.
+const ANNOUNCE_RETRY: Duration = Duration::from_secs(15);
+const ANNOUNCE_RETRIES: usize = 40;
 /// How long to wait before asking again a lighthouse that did not answer.
 const LIGHTHOUSE_NO_ANSWER_RETRY: Duration = Duration::from_secs(15);
 /// How long this node waits for its own connection to a lighthouse before
@@ -232,6 +235,8 @@ pub struct Peers {
     known: RwLock<Arc<KnownMap>>,
     last_status: RwLock<Option<Status>>,
     refresh_queued: AtomicBool,
+    /// Counts announcements, so a retry stops when a newer one starts.
+    announce_round: AtomicU64,
 }
 
 fn known_file(dir: &std::path::Path, publisher: &NodeIdentity) -> PathBuf {
@@ -287,6 +292,7 @@ impl Peers {
             known: RwLock::default(),
             last_status: RwLock::default(),
             refresh_queued: AtomicBool::new(false),
+            announce_round: AtomicU64::new(0),
         };
         this.load_known();
         this
@@ -544,7 +550,12 @@ impl Peers {
                     offers.push((spec.identity, have));
                 }
                 Err(e) => {
-                    state.conns.remove(&spec.identity);
+                    // Closed, not only forgotten: a connection left half
+                    // open after a network change gets in the way of the
+                    // next attempt.
+                    if let Some(stale) = state.conns.remove(&spec.identity) {
+                        stale.close();
+                    }
                     state
                         .errors
                         .insert(spec.identity, (Instant::now(), e.to_string()));
@@ -611,6 +622,17 @@ impl Peers {
         self.refresh().await;
     }
 
+    /// Refresh after `member` got in touch. It is evidently up, so it is
+    /// asked even if an earlier attempt to reach it failed a moment ago.
+    pub async fn refresh_after_word_from(&self, member: &NodeIdentity) {
+        {
+            let mut state = self.state.lock().await;
+            state.failed_until.remove(member);
+            state.refreshed = None;
+        }
+        self.refresh().await;
+    }
+
     /// The builds `publisher` currently publishes that this member accepts.
     #[must_use]
     pub fn accepted_from(&self, publisher: &NodeIdentity) -> Vec<ManifestEntry> {
@@ -640,7 +662,7 @@ impl Peers {
     /// Tell every member that can be reached right now that this member's
     /// published builds changed. Members that are away find out when they
     /// next ask. Returns how many were told.
-    pub async fn announce_change(&self) -> usize {
+    pub async fn announce_change(self: &Arc<Self>) -> usize {
         // Members on other networks are reached through a lighthouse, which
         // must have proven itself first. This member may not have had a
         // reason to check yet.
@@ -651,8 +673,44 @@ impl Peers {
             }
             self.check_lighthouses(&mut state).await;
         }
-        let mut told = 0;
-        for spec in &self.peers {
+        let round = self.announce_round.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut missed = self.announce_to((0..self.peers.len()).collect()).await;
+        let told = self.peers.len() - missed.len();
+        if !missed.is_empty() {
+            // A member that was out of reach just now (a network change, a
+            // restart) is told once it is back, instead of finding out at
+            // its next poll.
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                for _ in 0..ANNOUNCE_RETRIES {
+                    tokio::time::sleep(ANNOUNCE_RETRY).await;
+                    // A newer change has its own announcement.
+                    if this.announce_round.load(Ordering::SeqCst) != round {
+                        return;
+                    }
+                    let before = missed.len();
+                    missed = this.announce_to(missed).await;
+                    if missed.len() < before {
+                        info!(
+                            members = before - missed.len(),
+                            "announced the change to members that came back"
+                        );
+                    }
+                    if missed.is_empty() {
+                        return;
+                    }
+                }
+            });
+        }
+        told
+    }
+
+    /// Announce to the members at these positions in `peers`; returns the
+    /// ones that could not be told.
+    async fn announce_to(&self, targets: Vec<usize>) -> Vec<usize> {
+        let mut missed = Vec::new();
+        for i in targets {
+            let spec = &self.peers[i];
             let attempt = async {
                 let conn = {
                     let mut state = self.state.lock().await;
@@ -660,15 +718,18 @@ impl Peers {
                 };
                 conn.notify().await
             };
-            match tokio::time::timeout(REFRESH_TIMEOUT, attempt).await {
-                Ok(Ok(())) => told += 1,
-                Ok(Err(e)) => {
-                    debug!(member = %spec.name, error = %e, "could not announce a new build")
-                }
-                Err(_) => debug!(member = %spec.name, "could not announce a new build: timed out"),
+            let error = match tokio::time::timeout(REFRESH_TIMEOUT, attempt).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_owned(),
+            };
+            debug!(member = %spec.name, error, "could not announce a new build");
+            if let Some(stale) = self.state.lock().await.conns.remove(&spec.identity) {
+                stale.close();
             }
+            missed.push(i);
         }
-        told
+        missed
     }
 
     /// Find the verified manifest entry for a store hash that some
@@ -867,6 +928,21 @@ impl Peers {
             refreshed_secs_ago: state.refreshed.map(|t| secs(now.duration_since(t))),
             refreshing: false,
         }
+    }
+
+    /// Start over with every member: after this machine's network changed,
+    /// connections made before may linger without working.
+    pub async fn reconnect(&self) {
+        {
+            let mut state = self.state.lock().await;
+            for conn in state.conns.values() {
+                conn.close();
+            }
+            state.conns.clear();
+            state.failed_until.clear();
+            state.refreshed = None;
+        }
+        self.refresh().await;
     }
 
     /// Drop all peer connections.

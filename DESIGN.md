@@ -307,7 +307,9 @@ Members of different protocol versions do not talk to each other.
   direct connection, although the default route points at another
   interface. A member whose firewall is shut is seen by the others but
   reaches nobody. After a member's network goes down and comes back, a new
-  build still arrives.
+  build still arrives: that member connects to the others afresh, and an
+  announcement that could not be delivered is tried again every 15 seconds
+  for ten minutes.
 
 ## Not built or not tested
 

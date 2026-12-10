@@ -104,7 +104,7 @@ impl<S: Store> Replicator<S> {
 
     async fn copy_from(&self, from: NodeIdentity) {
         let name = self.peers.name_of(&from);
-        self.peers.refresh_now().await;
+        self.peers.refresh_after_word_from(&from).await;
         let wanted: Vec<StorePath> = self
             .peers
             .accepted_from(&from)

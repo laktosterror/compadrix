@@ -170,6 +170,7 @@ What a member logs at `info`:
 | Transfers | `fetching path=… from=desktop`, `sending a build this member published build=… to=laptop` |
 | Publishing | `published build=…`, `announced the change to the members that are up`, `member announced that its published builds changed` |
 | Copies | `copied a published build build=… from=desktop` |
+| Network changes | `local network discovery (mDNS) is active on these addresses`, `this machine's network changed: connecting to the members again`, `announced the change to members that came back` |
 | Lighthouse | `connected to lighthouse`, `lost the connection to lighthouse`, identity check results |
 | Addresses | `public address discovered`, or a warning when none is found |
 | Power | `now on battery: this member will exit when idle`, `now on mains power` |
@@ -211,6 +212,40 @@ Workspace layout:
   has another name must be listed too, or Nix builds it locally.
 - The local substituter sorts after cache.nixos.org, so a publisher cannot
   replace a path that upstream provides.
+
+## Areas to explore
+
+Not built. Ideas for making direct connections more likely, and for saying
+why when they fail.
+
+- **Explain reachability in `compadrix status`.** Today a member on relay
+  shows `via relay` without a reason. A REACH block could show the public
+  IPv4 and IPv6 address, whether the router granted a port mapping, which
+  addresses mDNS runs on, and a verdict:
+
+  ```
+  REACH
+  public IPv4   198.51.100.9 · port differs per lighthouse (41022, 58817)
+  public IPv6   none
+  router        no port mapping offered
+  local network mDNS on 192.168.1.42
+  verdict       ▲ difficult NAT: direct only to members with a fixed or mapped port
+  ```
+
+  It would tell apart the two usual causes: outgoing UDP blocked (no public
+  address at all) and a NAT that gives a new outside port per destination.
+  Telling the second needs two lighthouses, or one reachable over IPv4 and
+  IPv6. A member on relay would carry the reason under its row.
+- **Getting past a difficult NAT with what exists.** IPv6 on the members and
+  the lighthouse, so there is no NAT to punch; one member with a forwarded
+  UDP port and its public address in `members.<name>.addrs`; a VPN address in
+  `addrs` for members that share one; port mapping switched on in the router.
+- **A relay close to home.** A lighthouse on the home network, or members
+  relaying for each other, keeps relayed traffic fast and off a small
+  server's quota.
+- **Probing many ports** to guess the mapping of a difficult NAT. It means
+  working inside the connection logic of the transport and still fails when
+  both sides are difficult; probably not worth it.
 
 ## License
 

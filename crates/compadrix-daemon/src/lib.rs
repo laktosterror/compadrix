@@ -358,6 +358,17 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
     let serving = node.clone();
     tasks.spawn(async move { serving.serve(sharing).await });
 
+    // A network joined or left: connect to the members afresh.
+    let (changing, reconnecting, busy) = (node.clone(), peers.clone(), activity.clone());
+    tasks.spawn(async move {
+        loop {
+            changing.network_changed().await;
+            let _guard = busy.guard();
+            info!("this machine's network changed: connecting to the members again");
+            reconnecting.reconnect().await;
+        }
+    });
+
     let app = Arc::new(App {
         peers: peers.clone(),
         nix_key,

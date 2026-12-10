@@ -107,6 +107,8 @@ pub struct Node {
     /// Relays to include when dialing; lighthouses that failed their
     /// identity check are removed.
     relays: Arc<RwLock<Vec<RelayUrl>>>,
+    /// Signalled when the set of network interfaces changed.
+    network_changed: Arc<tokio::sync::Notify>,
 }
 
 fn parse_relay(url: &str) -> Result<RelayUrl, NetError> {
@@ -173,8 +175,14 @@ impl Node {
             }
         }
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
+        let network_changed = Arc::new(tokio::sync::Notify::new());
         if let Some(events) = mdns {
-            tokio::spawn(report_local_discoveries(events, config.trusted.clone()));
+            tokio::spawn(report_local_discoveries(
+                events,
+                config.trusted.clone(),
+                endpoint.clone(),
+                network_changed.clone(),
+            ));
         }
         debug!(identity = %config.secret.identity(), sockets = ?endpoint.bound_sockets(), "endpoint bound");
 
@@ -183,7 +191,14 @@ impl Node {
             secret: config.secret,
             trusted: Arc::new(config.trusted),
             relays: Arc::new(RwLock::new(urls)),
+            network_changed,
         })
+    }
+
+    /// Resolves each time the set of network interfaces has changed (a
+    /// network joined or left). Only reported while mDNS is on.
+    pub async fn network_changed(&self) {
+        self.network_changed.notified().await;
     }
 
     /// Addresses this node is reachable on (for tests and status).
@@ -446,6 +461,8 @@ async fn report_path_changes(conn: PeerConn, name: String) {
 async fn report_local_discoveries(
     mut events: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>,
     trusted: HashMap<NodeIdentity, String>,
+    endpoint: Endpoint,
+    network_changed: Arc<tokio::sync::Notify>,
 ) {
     use crate::lan::LanEvent;
     let name_of = |id: &EndpointId| {
@@ -471,6 +488,11 @@ async fn report_local_discoveries(
                         "mDNS saw a compadrix node that is not one of the configured members"
                     ),
                 }
+            }
+            // Have the endpoint look at its paths again right away.
+            LanEvent::NetworkChanged => {
+                endpoint.network_change().await;
+                network_changed.notify_waiters();
             }
             LanEvent::Gone { id } => {
                 if seen.remove(&id).is_some()
