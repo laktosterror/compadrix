@@ -10,6 +10,7 @@ let
     builder = "cpx1bsgpkerokssxvvxmltya2tmatbuyfbsxtdadvmmdoqjzkyvn6jvn2uctqrqg46xktlrn2y2dptyefrcsky6jor2cn7setnekijuvtcy";
     laptop = "cpx13uyxbrvqzoxotioidwjwkzvzcri2m7l6fhywbvz3gfvxl2jxjeyt4kqqscgyhxf3jhn5b5nhgjpasgeko4izivim5qrydr2c5ojgrzq";
     closed = "cpx17lj4i2v7lifuaujjkarldaxhmglln6qfq4jaxwba7revbhse7phnryawzmzpyux4nocorv72vlpbdu3d46dmxrclr3kmbfu6z34nn4i";
+    stranger = "cpx1d46yrymzhaffr5d3tfcic3ut4hvwdtbs3dn4hgttb7ey5cwn4q6h5cj2brxxm6sxe5nndfojjkoalu7uhfmjwlryh3ewr423jpuufhi";
   };
 
   build = name: ''
@@ -60,6 +61,25 @@ pkgs.testers.runNixOSTest {
     services.compadrix.openFirewall = true;
   };
 
+  # A newcomer: it has been given the builder's key, but nobody has added
+  # its own key yet.
+  nodes.stranger = {
+    imports = [ self.nixosModules.default ];
+    systemd.tmpfiles.rules = [
+      "d /var/lib/compadrix 0755 compadrix compadrix -"
+      "C /var/lib/compadrix/identity.key 0600 compadrix compadrix - ${./test/home-lighthouse.key}"
+    ];
+    services.compadrix = {
+      member.enable = true;
+      openFirewall = true;
+      members.builder = {
+        key = keys.builder;
+        accept = [ "myapp" ];
+      };
+    };
+    nix.settings.substituters = pkgs.lib.mkForce [ ];
+  };
+
   # A member whose firewall was left shut.
   nodes.closed = {
     imports = [ (member "client2") ];
@@ -70,6 +90,7 @@ pkgs.testers.runNixOSTest {
     builder.wait_for_unit("compadrix.service")
     laptop.wait_for_unit("compadrix.service")
     closed.wait_for_unit("compadrix.service")
+    stranger.wait_for_unit("compadrix.service")
 
     with subtest("members find each other on the local network with mDNS alone"):
         laptop.wait_until_succeeds(
@@ -89,6 +110,21 @@ pkgs.testers.runNixOSTest {
         print(status)
         assert '"path": "direct"' in status, "not connected directly"
         assert '"lighthouses": []' in status, "a lighthouse was configured"
+
+    with subtest("a newcomer's key can be read off the list of unknown machines"):
+        # It knocked on the builder, which checked its signature and noted
+        # what it calls itself.
+        builder.wait_until_succeeds("compadrix seen | grep -q 'key checked'", timeout=120)
+        listed = builder.succeed("compadrix seen")
+        print(listed)
+        assert 'stranger = { key = "${keys.stranger}"; };' in listed, listed
+        assert "1 machine that is not a member was seen" in builder.succeed("compadrix status || true")
+        # The laptop was not approached: it only saw the announcement.
+        laptop.wait_until_succeeds("compadrix seen | grep -q ${keys.stranger}", timeout=120)
+        assert "not checked" in laptop.succeed("compadrix seen")
+        # Being listed gives the newcomer nothing.
+        stranger.succeed("compadrix status --json | grep -q '\"connected\": false'")
+        stranger.fail(f"test -e {out}")
 
     with subtest("a member with a closed firewall is seen but cannot be reached"):
         # It announces itself, so the others see it, but nothing can

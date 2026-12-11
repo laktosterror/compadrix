@@ -320,8 +320,14 @@ struct MemberView {
     /// What goes in the version column, and whether it is a problem.
     version: Option<String>,
     connected: bool,
-    /// `direct 192.168.0.5:37516`, `relay vps`, or why not connected.
+    /// `direct 192.168.0.5:37516` or `relay vps`, while connected.
     path: String,
+    /// Why it is not connected, in a few words, if an attempt failed.
+    why: Option<String>,
+    /// Seconds since that attempt.
+    tried: Option<u64>,
+    /// Not connected and not for lack of trying: counts towards the verdict.
+    problem: bool,
     rtt: Option<u64>,
     offers: u64,
     publishes: u64,
@@ -333,43 +339,48 @@ struct MemberView {
 fn member_view(m: &Value) -> MemberView {
     let name = str_of(m, "name").unwrap_or("?").to_owned();
     let connected = bool_of(m, "connected").unwrap_or(false);
-    let (path, note) = if connected {
-        let path = match (str_of(m, "path"), str_of(m, "via")) {
-            (Some("direct"), Some(addr)) => {
-                format!("direct {}", addr.strip_prefix("ip:").unwrap_or(addr))
-            }
-            (Some("relay"), Some(lighthouse)) => format!("relay {lighthouse}"),
-            _ => "connecting".to_owned(),
-        };
-        (path, None)
-    } else if bool_of(m, "incompatible") == Some(true) {
+    let incompatible = bool_of(m, "incompatible") == Some(true);
+    let path = match (connected, str_of(m, "path"), str_of(m, "via")) {
+        (false, ..) => String::new(),
+        (true, Some("direct"), Some(addr)) => {
+            format!("direct {}", addr.strip_prefix("ip:").unwrap_or(addr))
+        }
+        (true, Some("relay"), Some(lighthouse)) => format!("relay {lighthouse}"),
+        (true, ..) => "connecting".to_owned(),
+    };
+    // The reason goes in the member's row. A note under it is kept for what
+    // the user can do something about.
+    let (why, note) = if connected {
+        (None, None)
+    } else if incompatible {
         // The two said hello and cannot work together; no retry fixes it.
         let runs = str_of(m, "version").map_or_else(
-            || "a compadrix version".to_owned(),
+            || {
+                if bool_of(m, "older") == Some(true) {
+                    "an older compadrix".to_owned()
+                } else {
+                    "another compadrix".to_owned()
+                }
+            },
             |v| format!("compadrix {v}"),
         );
         (
-            "incompatible".to_owned(),
-            Some(format!(
-                "member {name} runs {runs} that cannot work with this one: update all members together"
-            )),
-        )
-    } else if let Some(err) = str_of(m, "last_error") {
-        let ago = u64_of(m, "last_attempt_secs_ago")
-            .map_or_else(String::new, |s| format!(" {} ago", duration(s)));
-        (
-            format!("last tried{ago}"),
-            Some(format!("member {name} is not reachable: {err}")),
+            None,
+            Some(format!("update all members together: {name} runs {runs}")),
         )
     } else {
-        ("not asked yet".to_owned(), None)
+        (str_of(m, "last_error").map(short_reason), None)
     };
     MemberView {
         name,
         key: str_of(m, "identity").map_or_else(|| "-".to_owned(), short_key),
         version: member_version(m),
         connected,
+        problem: !connected && (incompatible || why.is_some()),
+        tried: u64_of(m, "last_attempt_secs_ago").filter(|_| !connected && !incompatible),
+        why,
         path,
+
         rtt: u64_of(m, "rtt_ms"),
         offers: u64_of(m, "offers").unwrap_or(0),
         publishes: u64_of(m, "publishes").unwrap_or(0),
@@ -436,15 +447,17 @@ fn reach_lines(status: &Value) -> Vec<(&'static str, String, Option<Tone>)> {
         )
     } else if !checked {
         ("not known yet", Tone::Dim)
+    } else if !udp_v4 && !udp_v6 && flag("captive_portal") == Some(true) {
+        // Only believed when UDP fails too: a proxy in front of a
+        // lighthouse can make the probe for it misfire on a healthy network.
+        (
+            "a sign-in page (captive portal) seems to intercept traffic",
+            Tone::Bad,
+        )
     } else if !udp_v4 && !udp_v6 {
         (
             "outgoing UDP looks blocked: members beyond this network are reached via relay only",
             Tone::Bad,
-        )
-    } else if flag("captive_portal") == Some(true) {
-        (
-            "a sign-in page (captive portal) seems to intercept traffic",
-            Tone::Warn,
         )
     } else if str_of(reach, "public_v6").is_some() {
         (
@@ -475,33 +488,70 @@ fn write_reach(out: &mut String, status: &Value, indent: &str, style: Style) {
     }
 }
 
-/// `2 (1 in use: myapp-1.2 from desktop · 1 held: mytool-0.3 from desktop)`.
+/// A connection error in a few words, for a table cell.
+fn short_reason(error: &str) -> String {
+    if error.starts_with("timed out") {
+        "timed out".to_owned()
+    } else if error.contains("No addressing information") {
+        "no address known".to_owned()
+    } else {
+        error.trim_start_matches("failed to connect: ").to_owned()
+    }
+}
+
+impl MemberView {
+    /// `offline 11s · timed out`, for the live view's path column.
+    fn offline_text(&self) -> String {
+        let mut text = "offline".to_owned();
+        if let Some(secs) = self.tried {
+            let _ = write!(text, " {}", duration(secs));
+        }
+        if let Some(why) = &self.why {
+            let _ = write!(text, " · {why}");
+        }
+        text
+    }
+
+    /// The one-shot table has a state column already: only the reason.
+    fn offline_detail(&self) -> String {
+        match (&self.why, self.tried) {
+            (Some(why), Some(secs)) => format!("{why}, tried {} ago", duration(secs)),
+            (Some(why), None) => why.clone(),
+            (None, _) if self.problem => "-".to_owned(),
+            (None, _) => "not asked yet".to_owned(),
+        }
+    }
+}
+
+/// Copies grouped by state and member:
+/// `1 in use from desktop: myapp-1.2 · 2 held from desktop: mytool-0.3, mylib-2`.
 fn copies_line(status: &Value) -> Option<String> {
     let copies = list_of(status, "copies");
     if copies.is_empty() {
         return None;
     }
-    let named = |in_use: bool| -> Vec<String> {
-        copies
-            .iter()
-            .filter(|c| bool_of(c, "in_use").unwrap_or(false) == in_use)
-            .map(|c| {
-                format!(
-                    "{} from {}",
-                    str_of(c, "build").unwrap_or("?"),
-                    str_of(c, "from").unwrap_or("?")
-                )
-            })
-            .collect()
-    };
-    let parts: Vec<String> = [(true, "in use"), (false, "held")]
+    // (in use, member) -> builds, in a stable order with "in use" first.
+    let mut groups: std::collections::BTreeMap<(bool, &str), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for copy in copies {
+        let held = !bool_of(copy, "in_use").unwrap_or(false);
+        groups
+            .entry((held, str_of(copy, "from").unwrap_or("?")))
+            .or_default()
+            .push(str_of(copy, "build").unwrap_or("?"));
+    }
+    let parts: Vec<String> = groups
         .into_iter()
-        .filter_map(|(in_use, label)| {
-            let names = named(in_use);
-            (!names.is_empty()).then(|| format!("{} {label}: {}", names.len(), names.join(", ")))
+        .map(|((held, from), builds)| {
+            format!(
+                "{} {} from {from}: {}",
+                builds.len(),
+                if held { "held" } else { "in use" },
+                builds.join(", ")
+            )
         })
         .collect();
-    Some(format!("{} ({})", copies.len(), parts.join(" · ")))
+    Some(parts.join(" · "))
 }
 
 fn machine_view(status: &Value, lighthouse_up: bool) -> MachineView {
@@ -516,11 +566,33 @@ fn machine_view(status: &Value, lighthouse_up: bool) -> MachineView {
     let addresses = if addrs.is_empty() {
         "none yet".to_owned()
     } else {
-        addrs
+        // The port is the same on all of them and is named once after
+        // the list. The public address has its own line under REACH; it is
+        // only repeated here when a daemon too old to report REACH answers.
+        let port = net
+            .and_then(|n| u64_of(n, "peer_port"))
+            .map(|p| format!(":{p}"));
+        let bare = |a: &str| match &port {
+            Some(port) => a.strip_suffix(port.as_str()).unwrap_or(a).to_owned(),
+            None => a.to_owned(),
+        };
+        let has_reach = status.get("reach").is_some();
+        let shown: Vec<String> = addrs
             .iter()
-            .map(|a| format!("{a} ({})", if is_local(a) { "local" } else { "public" }))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .filter(|a| is_local(a) || !has_reach)
+            .map(|a| {
+                if is_local(a) {
+                    bare(a)
+                } else {
+                    format!("{} (public)", bare(a))
+                }
+            })
+            .collect();
+        if shown.is_empty() {
+            "none on a local network".to_owned()
+        } else {
+            shown.join(", ")
+        }
     };
     // A member learns its public address from a lighthouse over UDP.
     // Connected to one but without a public address means that UDP is not
@@ -540,15 +612,24 @@ fn machine_view(status: &Value, lighthouse_up: bool) -> MachineView {
                 .and_then(Value::as_object)
                 .map(|map| map.iter().map(|(n, c)| format!("{n} {c}")).collect())
                 .unwrap_or_default();
+            // Names that have builds are in the counts already; only the
+            // ones still waiting for a first build are listed on their own.
+            let counted = p.get("by_name").and_then(Value::as_object);
+            let waiting: Vec<&str> = names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| counted.is_none_or(|map| !map.contains_key(*n)))
+                .collect();
+            let waiting = if waiting.is_empty() {
+                String::new()
+            } else {
+                format!(" · no build yet: {}", waiting.join(", "))
+            };
             match (builds, names.is_empty()) {
                 (0, true) => "nothing".to_owned(),
                 (0, false) => format!("nothing yet (names: {})", names.join(", ")),
-                (_, true) => format!("{builds} builds ({})", by_name.join(", ")),
-                (_, false) => format!(
-                    "{builds} builds ({}) · names: {}",
-                    by_name.join(", "),
-                    names.join(", ")
-                ),
+                (1, _) => format!("1 build: {}{waiting}", by_name.join(", ")),
+                _ => format!("{builds} builds: {}{waiting}", by_name.join(", ")),
             }
         },
     );
@@ -598,6 +679,8 @@ fn version_cell(version: Option<&str>, own: Option<&str>, compare: bool) -> Cell
 
 /// Everything the two layouts show, gathered once.
 struct View {
+    /// How many things need attention.
+    problems: usize,
     /// The version of the daemon that answered.
     own_version: Option<String>,
     lighthouses: Vec<LighthouseView>,
@@ -625,7 +708,12 @@ fn view(status: &Value) -> View {
         .collect();
     let healthy = lighthouses.iter().all(|l| l.fine)
         && (members.is_empty() || members.iter().any(|m| m.connected));
+    // Everything that is wrong, whether or not a note says more about it.
+    let problems = lighthouses.iter().filter(|l| l.note.is_some()).count()
+        + members.iter().filter(|m| m.problem).count()
+        + usize::from(machine.note.is_some());
     View {
+        problems,
         own_version: str_of(status, "version").map(str::to_owned),
         lighthouses,
         members,
@@ -636,7 +724,7 @@ fn view(status: &Value) -> View {
 }
 
 fn verdict(view: &View, style: Style) -> String {
-    match view.notes.len() {
+    match view.problems {
         0 => format!("{} all good", style.mark(Tone::Good)),
         1 => format!("{} 1 thing needs attention", style.mark(Tone::Warn)),
         n => format!("{} {n} things need attention", style.mark(Tone::Warn)),
@@ -663,6 +751,81 @@ fn accepted_text(m: &MemberView) -> String {
     }
 }
 
+/// The list of machines that are not members, each with a line ready to
+/// paste into the configuration.
+#[must_use]
+pub fn render_seen(status: &Value, style: Style) -> String {
+    let unknown = list_of(status, "unknown");
+    if unknown.is_empty() {
+        return "No machine other than the members has been seen.\n".to_owned();
+    }
+    let mut out = String::new();
+    for machine in unknown {
+        let name = str_of(machine, "name");
+        let mut line = format!(
+            "{}  {} {} ago",
+            style.head(name.unwrap_or("(no name)")),
+            str_of(machine, "seen").unwrap_or("seen"),
+            duration(u64_of(machine, "secs_ago").unwrap_or(0)),
+        );
+        let _ = write!(
+            line,
+            " · {}",
+            if bool_of(machine, "checked") == Some(true) {
+                style.tone(Tone::Good, "key checked")
+            } else {
+                style.tone(Tone::Warn, "not checked")
+            }
+        );
+        if let Some(version) = str_of(machine, "version") {
+            let _ = write!(line, " · compadrix {version}");
+        }
+        let _ = writeln!(out, "{line}");
+        // A Nix attribute name needs quotes unless it is a plain word.
+        let attr = name.unwrap_or("new-member");
+        let plain = attr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && !attr.starts_with(|c: char| c.is_ascii_digit() || c == '-');
+        let attr = if plain {
+            attr.to_owned()
+        } else {
+            format!("\"{attr}\"")
+        };
+        let _ = writeln!(
+            out,
+            "  {attr} = {{ key = \"{}\"; }};\n",
+            str_of(machine, "identity").unwrap_or("?")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        style.tone(
+            Tone::Dim,
+            "Being listed here gives a machine nothing. Names are its own choice, and\n\
+             \"not checked\" means it only announced the key. Compare the key with its\n\
+             owner before adding the line under services.compadrix.members."
+        )
+    );
+    out
+}
+
+/// One line for the status: how many such machines there are.
+fn unknown_line(status: &Value) -> Option<String> {
+    match list_of(status, "unknown").len() {
+        0 => None,
+        1 => Some("1 machine that is not a member was seen · compadrix seen".to_owned()),
+        n => Some(format!(
+            "{n} machines that are not members were seen · compadrix seen"
+        )),
+    }
+}
+
+/// Columns that only say something while a member is connected. They are
+/// left out when none is, instead of showing a column of dashes.
+const TRAFFIC_COLUMNS: [&str; 3] = ["RTT", "OFFERS", "PUBLISHES"];
+
 /// The one-shot report: tables that are easy to scan and to compare.
 /// Returns the text and whether everything is healthy (see [`View`]).
 #[must_use]
@@ -688,12 +851,13 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
         let _ = writeln!(out, "{}", style.head("MEMBER"));
         let _ = writeln!(out, "none configured (services.compadrix.members)");
     } else {
+        let any_connected = view.members.iter().any(|m| m.connected);
         let rows: Vec<Vec<Cell>> = view
             .members
             .iter()
             .map(|m| {
                 let dash = || toned("-", Tone::Dim);
-                vec![
+                [
                     cell(&m.name),
                     toned(&m.key, Tone::Dim),
                     version_cell(m.version.as_deref(), view.own_version.as_deref(), true),
@@ -702,40 +866,50 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
                     } else {
                         toned("offline", Tone::Warn)
                     },
-                    cell(&m.path),
-                    m.rtt
-                        .filter(|_| m.connected)
-                        .map_or_else(dash, |r| cell(format!("{r} ms"))),
                     if m.connected {
-                        cell(m.offers.to_string())
+                        cell(&m.path)
                     } else {
-                        dash()
+                        toned(m.offline_detail(), Tone::Dim)
                     },
-                    if m.connected {
-                        cell(m.publishes.to_string())
-                    } else {
-                        dash()
-                    },
-                    cell(accepted_text(m)),
                 ]
+                .into_iter()
+                .chain(
+                    any_connected
+                        .then(|| {
+                            [
+                                m.rtt
+                                    .filter(|_| m.connected)
+                                    .map_or_else(dash, |r| cell(format!("{r} ms"))),
+                                if m.connected {
+                                    cell(m.offers.to_string())
+                                } else {
+                                    dash()
+                                },
+                                if m.connected {
+                                    cell(m.publishes.to_string())
+                                } else {
+                                    dash()
+                                },
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain([cell(accepted_text(m))])
+                .collect()
             })
             .collect();
-        table(
-            &mut out,
-            &[
-                "MEMBER",
-                "KEY",
-                "VERSION",
-                "STATE",
-                "PATH",
-                "RTT",
-                "OFFERS",
-                "PUBLISHES",
-                "ACCEPTED HERE",
-            ],
-            &rows,
-            style,
-        );
+        let header: Vec<&str> = ["MEMBER", "KEY", "VERSION", "STATE", "PATH"]
+            .into_iter()
+            .chain(
+                any_connected
+                    .then_some(TRAFFIC_COLUMNS)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(["ACCEPTED HERE"])
+            .collect();
+        table(&mut out, &header, &rows, style);
     }
 
     if !view.lighthouses.is_empty() {
@@ -762,6 +936,10 @@ pub fn render(status: &Value, style: Style) -> (String, bool) {
             &rows,
             style,
         );
+    }
+
+    if let Some(line) = unknown_line(status) {
+        let _ = writeln!(out, "\n{}\n{line}", style.head("UNKNOWN"));
     }
 
     let _ = writeln!(out, "\n{}", style.head("THIS MACHINE"));
@@ -876,61 +1054,72 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
     if view.members.is_empty() {
         let _ = writeln!(out, "  none configured (services.compadrix.members)");
     } else {
+        let any_connected = view.members.iter().any(|m| m.connected);
         let rows = view
             .members
             .iter()
             .map(|m| {
                 let dash = || toned("-", Tone::Dim);
                 GridRow {
-                    mark: match (m.connected, &m.note) {
+                    mark: match (m.connected, m.problem) {
                         (true, _) => Tone::Good,
-                        (false, Some(_)) => Tone::Bad,
-                        (false, None) => Tone::Dim,
+                        (false, true) => Tone::Bad,
+                        (false, false) => Tone::Dim,
                     },
-                    cells: vec![
+                    cells: [
                         cell(&m.name),
                         toned(&m.key, Tone::Dim),
                         version_cell(m.version.as_deref(), view.own_version.as_deref(), true),
                         if m.connected {
                             cell(&m.path)
                         } else {
-                            toned(format!("offline, {}", m.path), Tone::Warn)
+                            toned(m.offline_text(), Tone::Warn)
                         },
-                        m.rtt
-                            .filter(|_| m.connected)
-                            .map_or_else(dash, |r| cell(format!("{r} ms"))),
-                        if m.connected {
-                            cell(m.offers.to_string())
-                        } else {
-                            dash()
-                        },
-                        if m.connected {
-                            cell(m.publishes.to_string())
-                        } else {
-                            dash()
-                        },
-                        cell(accepted_text(m)),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(
+                        any_connected
+                            .then(|| {
+                                [
+                                    m.rtt
+                                        .filter(|_| m.connected)
+                                        .map_or_else(dash, |r| cell(format!("{r} ms"))),
+                                    if m.connected {
+                                        cell(m.offers.to_string())
+                                    } else {
+                                        dash()
+                                    },
+                                    if m.connected {
+                                        cell(m.publishes.to_string())
+                                    } else {
+                                        dash()
+                                    },
+                                ]
+                            })
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .chain([cell(accepted_text(m))])
+                    .collect(),
                     note: m.note.clone(),
                 }
             })
             .collect::<Vec<_>>();
-        grid(
-            &mut out,
-            &[
-                "NAME",
-                "KEY",
-                "VERSION",
-                "PATH",
-                "RTT",
-                "OFFERS",
-                "PUBLISHES",
-                "ACCEPTED HERE",
-            ],
-            &rows,
-            &shared,
-            style,
-        );
+        let header: Vec<&str> = ["NAME", "KEY", "VERSION", "PATH"]
+            .into_iter()
+            .chain(
+                any_connected
+                    .then_some(TRAFFIC_COLUMNS)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(["ACCEPTED HERE"])
+            .collect();
+        grid(&mut out, &header, &rows, &shared, style);
+    }
+
+    if let Some(line) = unknown_line(status) {
+        let _ = writeln!(out, "\n{}\n  {line}", style.head("Unknown"));
     }
 
     let _ = writeln!(out, "\n{}", style.head("This machine"));
@@ -961,9 +1150,27 @@ pub fn render_live(status: &Value, style: Style) -> (String, bool) {
     let recent = list_of(status, "recent");
     if !recent.is_empty() {
         let _ = writeln!(out, "\n{}", style.head("Recent"));
-        for event in recent.iter().take(RECENT_SHOWN) {
+        // The same thing happening again is one line with a count, at the
+        // time it last happened (events come newest first).
+        let mut distinct: Vec<(&Value, usize)> = Vec::new();
+        for event in recent {
+            let text = str_of(event, "text").unwrap_or_default();
+            match distinct
+                .iter_mut()
+                .find(|(seen, _)| str_of(seen, "text").unwrap_or_default() == text)
+            {
+                Some((_, times)) => *times += 1,
+                None => distinct.push((event, 1)),
+            }
+        }
+        for (event, times) in distinct.into_iter().take(RECENT_SHOWN) {
             let ago = u64_of(event, "secs_ago").map_or_else(String::new, duration);
             let text = str_of(event, "text").unwrap_or_default();
+            let text = &if times > 1 {
+                format!("{text}   ×{times}")
+            } else {
+                text.to_owned()
+            };
             let tone = match str_of(event, "level") {
                 Some("error") => Tone::Bad,
                 Some("warn") => Tone::Warn,
@@ -1113,12 +1320,22 @@ mod tests {
         assert!(!ok, "no member can be worked with");
         assert!(text.contains("1.9.0 (incompatible)"), "{text}");
         assert!(text.contains("older (incompatible)"), "{text}");
+        // Said once per member: in the version column, with one note on
+        // what to do. The path column only says offline.
         assert!(
-            text.contains("▲ member work-laptop runs compadrix 1.9.0 that cannot work with this one: update all members together"),
+            text.contains("▲ update all members together: work-laptop runs compadrix 1.9.0"),
             "{text}"
         );
+        assert!(
+            text.contains("▲ update all members together: old-box runs an older compadrix"),
+            "{text}"
+        );
+        assert!(text.contains("▲ 2 things need attention"), "{text}");
         let (live, _) = render_live(&status, plain());
-        assert!(live.contains("1.9.0 (incompatible)"), "{live}");
+        assert!(live.contains("1.9.0 (incompatible)  offline  "), "{live}");
+        assert_eq!(live.matches("incompatible").count(), 2, "{live}");
+        // Nobody is connected: no columns of dashes.
+        assert!(!live.contains("RTT"), "{live}");
     }
 
     #[test]
@@ -1130,7 +1347,7 @@ mod tests {
         ]);
         let (text, _) = render(&status, plain());
         assert!(
-            text.contains("copies      2 (1 in use: myapp-1.2 from work-laptop · 1 held: mytool-0.3 from work-laptop)"),
+            text.contains("copies      1 in use from work-laptop: myapp-1.2 · 1 held from work-laptop: mytool-0.3"),
             "{text}"
         );
         // Nothing is said when there are none.
@@ -1198,6 +1415,96 @@ mod tests {
     }
 
     #[test]
+    fn repeated_events_are_one_line_with_a_count() {
+        let mut status = healthy();
+        status["recent"] = serde_json::json!([
+            {"secs_ago": 3, "level": "info", "text": "published build=mytool-0.4"},
+            {"secs_ago": 60, "level": "warn", "text": "turned away old-box"},
+            {"secs_ago": 90, "level": "warn", "text": "turned away old-box"},
+            {"secs_ago": 120, "level": "warn", "text": "turned away old-box"}
+        ]);
+        let (text, _) = render_live(&status, plain());
+        assert_eq!(text.matches("turned away old-box").count(), 1, "{text}");
+        assert!(
+            text.contains("     1m ago  turned away old-box   ×3"),
+            "{text}"
+        );
+        assert!(text.contains("published build=mytool-0.4\n"), "{text}");
+    }
+
+    #[test]
+    fn a_captive_portal_is_only_believed_when_udp_fails() {
+        let verdict = |reach: Value| {
+            let mut status = healthy();
+            status["reach"] = reach;
+            render(&status, plain()).0
+        };
+        // A proxy in front of a lighthouse can trip the probe on a healthy
+        // network: with UDP working it is not a sign-in page.
+        let healthy_network = verdict(serde_json::json!({
+            "checked": true, "udp_v4": true, "udp_v6": false, "captive_portal": true,
+            "public_v4": "203.0.113.25:37516", "local_discovery": []
+        }));
+        assert!(
+            healthy_network.contains("● direct connections should work"),
+            "{healthy_network}"
+        );
+        let portal = verdict(serde_json::json!({
+            "checked": true, "udp_v4": false, "udp_v6": false, "captive_portal": true,
+            "local_discovery": []
+        }));
+        assert!(
+            portal.contains("✕ a sign-in page (captive portal)"),
+            "{portal}"
+        );
+    }
+
+    #[test]
+    fn unknown_machines_are_listed_ready_to_paste() {
+        let mut status = healthy();
+        assert!(render_seen(&status, plain()).starts_with("No machine other than the members"));
+        assert!(!render(&status, plain()).0.contains("UNKNOWN"));
+        status["unknown"] = serde_json::json!([
+            {"identity": OTHER, "name": "anna-laptop", "version": "1.9.0", "checked": true,
+             "seen": "knocked through vps", "secs_ago": 120, "times": 3},
+            {"identity": LH, "checked": false, "seen": "on the local network, 192.168.0.52",
+             "secs_ago": 840, "times": 0}
+        ]);
+        let text = render_seen(&status, plain());
+        assert!(
+            text.contains(
+                "anna-laptop  knocked through vps 2m ago · key checked · compadrix 1.9.0\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("  anna-laptop = {{ key = \"{OTHER}\"; }};\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("(no name)  on the local network, 192.168.0.52 14m ago · not checked\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("  new-member = {{ key = \"{LH}\"; }};\n")),
+            "{text}"
+        );
+        assert!(text.contains("Compare the key with its"), "{text}");
+        // The status only points at the list.
+        let (once, ok) = render(&status, plain());
+        assert!(ok, "unknown machines are not a problem");
+        assert!(
+            once.contains("UNKNOWN\n2 machines that are not members were seen · compadrix seen"),
+            "{once}"
+        );
+        assert!(
+            render_live(&status, plain())
+                .0
+                .contains("Unknown\n  2 machines")
+        );
+    }
+
+    #[test]
     fn short_keys_keep_both_ends() {
         assert_eq!(short_key(ME), "cpx1rpultt…hajshy");
         assert_eq!(short_key("short"), "short");
@@ -1233,10 +1540,13 @@ mod tests {
             text.contains("home        not pinned         -        standby          not pinned"),
             "{text}"
         );
-        assert!(text.contains(
-            "addresses   192.168.0.191:37516 (local), 185.209.199.93:33315 (public) · UDP 37516"
-        ));
-        assert!(text.contains("publishing  2 builds (myapp 2) · names: myapp"));
+        // No reach report in this answer (an older daemon): the public
+        // address is still shown here.
+        assert!(
+            text.contains("addresses   192.168.0.191, 185.209.199.93:33315 (public) · UDP 37516"),
+            "{text}"
+        );
+        assert!(text.contains("publishing  2 builds: myapp 2\n"), "{text}");
         assert!(!text.contains("NOTES"));
         // The one-shot report has no event list.
         assert!(!text.contains("Recent"));
@@ -1250,11 +1560,12 @@ mod tests {
             "an unverified pinned lighthouse and no member connected"
         );
         assert!(text.contains("▲ 3 things need attention"), "{text}");
-        assert!(text.contains("offline"));
-        assert!(text.contains("last tried 16s ago"));
+        // Why the member is offline is in its row, not repeated as a note.
+        assert!(text.contains("offline  timed out, tried 16s ago"), "{text}");
+        assert!(!text.contains("is not reachable"), "{text}");
+        assert!(!text.contains("RTT"), "{text}");
         assert!(text.contains("NOTES"));
         assert!(text.contains("▲ lighthouse vps identity no answer: nothing with the pinned key answered (asked again in 12s)"));
-        assert!(text.contains("▲ member desktop is not reachable: timed out"));
         assert!(text.contains("▲ no public address: UDP to the lighthouse is not getting through"));
         assert!(text.contains("asking the members now…"));
     }
@@ -1319,7 +1630,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle}: {text}"))
         };
         assert_eq!(at("▲ lighthouse vps identity no answer"), at("✕ vps") + 1);
-        assert_eq!(at("▲ member desktop is not reachable"), at("✕ desktop") + 1);
+        assert!(
+            lines[at("✕ desktop")].contains("offline 16s · timed out"),
+            "{text}"
+        );
+        assert!(!text.contains("is not reachable"), "{text}");
         assert_eq!(at("▲ no public address"), at("addresses") + 1);
         assert!(text.contains("on battery"));
     }

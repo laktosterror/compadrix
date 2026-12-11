@@ -26,6 +26,8 @@ use tracing::{debug, info, warn};
 
 /// Service name shared with iroh's mDNS lookup.
 const SERVICE: &str = "irohv1";
+/// TXT attribute carrying a compadrix member's full identity.
+const IDENTITY_ATTRIBUTE: &str = "cpx";
 /// TXT attribute carrying a peer's relay.
 const RELAY_ATTRIBUTE: &str = "relay";
 /// Where an address came from, as iroh reports it.
@@ -44,6 +46,9 @@ pub enum LanEvent {
     Found {
         id: EndpointId,
         addrs: Vec<SocketAddr>,
+        /// The full identity it announces for itself, if it does. A claim:
+        /// only the transport key in it is known to be its own.
+        identity: Option<String>,
     },
     /// A peer said goodbye.
     Gone { id: EndpointId },
@@ -76,7 +81,10 @@ impl LanLookup {
     /// Start announcing and listening. Must be called inside a tokio
     /// runtime. Events start flowing at once, so nothing found early is
     /// missed.
-    pub fn spawn(own: EndpointId) -> Result<(Self, mpsc::Receiver<LanEvent>), String> {
+    pub fn spawn(
+        own: EndpointId,
+        identity: String,
+    ) -> Result<(Self, mpsc::Receiver<LanEvent>), String> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::channel(64);
         let interfaces = interfaces();
@@ -94,7 +102,7 @@ impl LanLookup {
             .spawn(&tokio::runtime::Handle::current())
             .map_err(|e| e.to_string())?;
         report_interfaces(&interfaces);
-        let task = tokio::spawn(run(own, guard, interfaces, rx, events_tx));
+        let task = tokio::spawn(run(own, identity, guard, interfaces, rx, events_tx));
         Ok((
             Self {
                 tx,
@@ -143,6 +151,7 @@ struct Waiter {
 
 async fn run(
     own: EndpointId,
+    identity: String,
     guard: DropGuard,
     mut interfaces: BTreeSet<Ipv4Addr>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
@@ -156,7 +165,7 @@ async fn run(
         tokio::select! {
             msg = rx.recv() => match msg {
                 None => return,
-                Some(Msg::Publish(data)) => announce(&guard, &data),
+                Some(Msg::Publish(data)) => announce(&guard, &data, &identity),
                 Some(Msg::Interfaces(current)) => {
                     for gone in interfaces.difference(&current) {
                         guard.remove_interface_v4(*gone);
@@ -196,7 +205,11 @@ async fn run(
                         .is_none_or(|old| old.endpoint_info() != item.endpoint_info());
                     if changed {
                         let addrs = item.endpoint_info().to_endpoint_addr().ip_addrs().copied().collect();
-                        let _ = events.try_send(LanEvent::Found { id, addrs });
+                        let identity = peer
+                            .txt_attribute(IDENTITY_ATTRIBUTE)
+                            .flatten()
+                            .map(str::to_owned);
+                        let _ = events.try_send(LanEvent::Found { id, addrs, identity });
                     }
                     known.insert(id, item);
                 }
@@ -210,8 +223,15 @@ async fn run(
 }
 
 /// Replace what this machine announces about itself.
-fn announce(guard: &DropGuard, data: &EndpointData) {
+fn announce(guard: &DropGuard, data: &EndpointData, identity: &str) {
     guard.remove_all();
+    // The full identity, so a newcomer's key can be read off the network
+    // by the people who will add it. It is a public key.
+    if let Err(e) =
+        guard.set_txt_attribute(IDENTITY_ATTRIBUTE.to_string(), Some(identity.to_owned()))
+    {
+        debug!(error = ?e, "could not announce the identity over mDNS");
+    }
     let mut by_port: HashMap<u16, Vec<std::net::IpAddr>> = HashMap::new();
     for addr in data.ip_addrs() {
         by_port.entry(addr.port()).or_default().push(addr.ip());

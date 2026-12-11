@@ -237,7 +237,7 @@ impl<S: Store> Replicator<S> {
         for name in names {
             let version = version_of(&name).to_owned();
             highest
-                .entry(package_name(&name).to_owned())
+                .entry(package_name(&name))
                 .and_modify(|best: &mut String| {
                     if compare_versions(&version, best).is_gt() {
                         best.clone_from(&version);
@@ -249,7 +249,7 @@ impl<S: Store> Replicator<S> {
             let (wanted, older): (Vec<StorePath>, Vec<StorePath>) =
                 latest.into_iter().partition(|p| {
                     highest
-                        .get(package_name(p.name()))
+                        .get(&package_name(p.name()))
                         .is_none_or(|best| compare_versions(version_of(p.name()), best).is_eq())
                 });
             for path in &older {

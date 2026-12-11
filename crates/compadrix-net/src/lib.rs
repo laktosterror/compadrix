@@ -8,9 +8,11 @@ mod lan;
 mod node;
 mod pin;
 mod rpc;
+mod unknown;
 
 use std::{pin::Pin, sync::Arc};
 
+use compadrix_core::NodeIdentity;
 use compadrix_core::{
     Manifest,
     wire::{Announcement, DOMAIN_MANIFEST},
@@ -21,6 +23,7 @@ use tokio::io::AsyncRead;
 
 pub use node::{Node, NodeConfig, PathInfo, PeerConn, Reach, RelaySpec, RelayState, Role};
 pub use rpc::Handler;
+pub use unknown::Unknown;
 
 /// A stream of NAR bytes.
 pub type NarReader = Pin<Box<dyn AsyncRead + Send>>;
@@ -34,6 +37,13 @@ pub enum NetError {
     Connect(String),
     #[error("peer is not in the trusted node set")]
     Untrusted,
+    /// A machine that proved who it is, but is not a member.
+    #[error("not a member")]
+    Unknown {
+        identity: NodeIdentity,
+        name: Option<String>,
+        software: Option<String>,
+    },
     #[error("handshake failed: {0}")]
     Handshake(String),
     /// A trusted member that speaks another protocol version.
@@ -88,6 +98,8 @@ pub fn verify_announcement(announcement: &Announcement) -> Result<Manifest, NetE
 pub struct PeerVersion {
     /// Its compadrix version, if it said (1.8 and later do).
     pub software: Option<String>,
+    /// What it calls itself, if it said (1.9 and later do).
+    pub name: Option<String>,
     /// The protocol version it speaks.
     pub protocol: u16,
 }

@@ -221,6 +221,19 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         mdns: config.mdns,
     })
     .await?;
+    // What this machine calls itself to the members it talks to.
+    if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        node.set_name(host.trim());
+    }
+    // Machines that are not members but were noticed, kept across restarts
+    // so a newcomer's key can be copied later.
+    let seen_file = config.state_dir.join("seen.json");
+    if let Some(list) = std::fs::read(&seen_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        node.restore_unknown(list);
+    }
 
     let member_count = others.len();
     let peer_specs = others
@@ -390,9 +403,36 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         }
     });
 
+    // Write down who was noticed, when that changed.
+    let noticing = node.clone();
+    tasks.spawn(async move {
+        let mut written = noticing.unknown();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let now = noticing.unknown();
+            if now != written
+                && let Ok(bytes) = serde_json::to_vec(&now)
+                && tokio::fs::write(&seen_file, bytes).await.is_ok()
+            {
+                written = now;
+            }
+        }
+    });
+
     // Say hello to the members. One that published while this machine was
-    // away learns it is back, and tells it what is new.
-    peers.refresh_in_background();
+    // away learns it is back, and tells it what is new. Right after start
+    // some may not be found yet (local discovery takes a moment, a
+    // lighthouse is still connecting), so the ones not reached are tried a
+    // few more times, then left until something needs them.
+    let greeting = peers.clone();
+    tokio::spawn(async move {
+        for wait in [0, 15, 30, 60, 120] {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            if greeting.greet().await {
+                break;
+            }
+        }
+    });
 
     let app = Arc::new(App {
         peers: peers.clone(),

@@ -255,7 +255,10 @@ For more detail in the journal, set
 ## Day-to-day
 
 - Add a machine: run phase 1 on it, add its line to the shared file, redeploy
-  the members.
+  the members. Its key does not have to be sent over: give the new machine
+  the shared file (so it knows the existing members), and `compadrix seen` on
+  a member it reached lists the newcomer with its key and a line to paste.
+  Have the owner confirm the first and last characters of the key first.
 - Remove a machine: delete its line and redeploy.
 - Update compadrix: `nix flake update compadrix`, then redeploy **all**
   machines together.

@@ -151,6 +151,12 @@ pub struct Node {
     live: Arc<RwLock<HashMap<NodeIdentity, PeerConn>>>,
     /// Starts serving requests on a connection; set by [`Node::serve`].
     serve_on: Arc<std::sync::OnceLock<ServeOn>>,
+    /// Machines that are not members but were noticed.
+    unknown: Arc<crate::unknown::UnknownList>,
+    /// Members already reported as turned away, to say it once.
+    turned_away: Arc<std::sync::Mutex<std::collections::HashSet<NodeIdentity>>>,
+    /// What this machine calls itself in hellos.
+    name: Arc<RwLock<Option<String>>>,
     /// Whether members are looked for on the local network.
     mdns: bool,
     /// The protocol version said in hellos; only tests change it.
@@ -213,7 +219,7 @@ impl Node {
         let mut mdns = None;
         if config.mdns {
             let own_id = SecretKey::from_bytes(&config.secret.ed25519_seed()).public();
-            match crate::lan::LanLookup::spawn(own_id) {
+            match crate::lan::LanLookup::spawn(own_id, config.secret.identity().to_string()) {
                 Ok((lookup, events)) => {
                     builder = builder.address_lookup(lookup.clone());
                     mdns = Some((lookup, events));
@@ -223,9 +229,14 @@ impl Node {
         }
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
         let network_changed = Arc::new(tokio::sync::Notify::new());
+        let unknown = Arc::new(crate::unknown::UnknownList::default());
         let mut lookup = None;
         if let Some((mdns, events)) = mdns {
-            tokio::spawn(report_local_discoveries(events, config.trusted.clone()));
+            tokio::spawn(report_local_discoveries(
+                events,
+                config.trusted.clone(),
+                unknown.clone(),
+            ));
             lookup = Some(mdns);
         }
         if !matches!(config.role, Role::Lighthouse) {
@@ -246,6 +257,9 @@ impl Node {
             versions: Arc::default(),
             live: Arc::default(),
             serve_on: Arc::default(),
+            unknown,
+            turned_away: Arc::default(),
+            name: Arc::default(),
             mdns: mdns_on,
             protocol: Arc::new(std::sync::atomic::AtomicU16::new(
                 compadrix_core::wire::PROTOCOL_VERSION,
@@ -258,6 +272,30 @@ impl Node {
     pub fn speak_protocol(&self, version: u16) {
         self.protocol
             .store(version, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Machines that are not members but were noticed: they tried to
+    /// connect and proved their key, or announced it on the local network.
+    #[must_use]
+    pub fn unknown(&self) -> Vec<crate::Unknown> {
+        self.unknown.list()
+    }
+
+    /// Put back what was noticed before a restart.
+    pub fn restore_unknown(&self, list: Vec<crate::Unknown>) {
+        self.unknown.restore(list);
+    }
+
+    /// What this machine calls itself to the members it talks to, such as
+    /// its host name. Shown to them next to its key; nothing depends on it.
+    pub fn set_name(&self, name: &str) {
+        if let Ok(mut slot) = self.name.write() {
+            *slot = handshake::plain(name.to_owned(), 63);
+        }
+    }
+
+    fn own_name(&self) -> Option<String> {
+        self.name.read().ok().and_then(|n| n.clone())
     }
 
     /// The live connection to `member`, if there is one, whichever side
@@ -446,7 +484,14 @@ impl Node {
             .map_err(|e| NetError::Connect(e.to_string()))?;
 
         let protocol = self.protocol.load(std::sync::atomic::Ordering::Relaxed);
-        let outcome = handshake::dial(&conn, &self.secret, &self.trusted, protocol).await;
+        let outcome = handshake::dial(
+            &conn,
+            &self.secret,
+            &self.trusted,
+            protocol,
+            self.own_name().as_deref(),
+        )
+        .await;
         // The member dialed is the one that answered: its transport key is
         // checked by the connection itself.
         remember_version(&self.versions, *peer, &outcome);
@@ -489,6 +534,8 @@ impl Node {
                 (self.secret.clone(), self.trusted.clone(), handler.clone());
             let versions = self.versions.clone();
             let live = self.live.clone();
+            let (unknown, turned_away) = (self.unknown.clone(), self.turned_away.clone());
+            let own_name = self.own_name();
             let protocol = self.protocol.load(std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let conn = match incoming.await {
@@ -498,7 +545,18 @@ impl Node {
                         return;
                     }
                 };
-                let outcome = handshake::accept(&conn, &secret, &trusted, protocol).await;
+                // A machine that is not a member gets a hearing, within
+                // limits: it may be a newcomer the user wants to add.
+                let stranger = !handshake::ed25519_trusted(&conn, &trusted);
+                let outcome = handshake::accept(
+                    &conn,
+                    &secret,
+                    &trusted,
+                    protocol,
+                    own_name.as_deref(),
+                    stranger && unknown.may_hear(),
+                )
+                .await;
                 // Whoever holds this transport key and passed the check, or
                 // was told apart only by its protocol version, is a member.
                 if let Some(id) = trusted
@@ -510,6 +568,9 @@ impl Node {
                 match outcome {
                     Ok(peer) => {
                         let name = trusted.get(&peer.identity).cloned().unwrap_or_default();
+                        if let Ok(mut told) = turned_away.lock() {
+                            told.remove(&peer.identity);
+                        }
                         info!(member = %name, "member connected to this one");
                         // This node asks the member over the same connection.
                         if let Ok(mut live) = live.write() {
@@ -530,13 +591,56 @@ impl Node {
                         debug!("turned away a connection from an unknown key");
                         conn.close(1u32.into(), b"rejected");
                     }
+                    Err(NetError::Unknown {
+                        identity,
+                        name,
+                        software,
+                    }) => {
+                        let path = PeerConn {
+                            conn: conn.clone(),
+                            identity,
+                            software: None,
+                        }
+                        .path();
+                        let at = crate::unknown::now();
+                        let new = unknown.note(crate::Unknown {
+                            identity: identity.to_string(),
+                            name: name.clone(),
+                            version: software,
+                            checked: true,
+                            path: match &path {
+                                Some(p) if !p.direct => "relay",
+                                _ => "direct",
+                            }
+                            .to_owned(),
+                            addr: path.map(|p| p.addr),
+                            first_seen: at,
+                            last_seen: at,
+                            times: 1,
+                        });
+                        if new {
+                            info!(
+                                name = name.as_deref().unwrap_or("(none)"),
+                                key = %identity,
+                                "a machine that is not a member tried to connect (`compadrix seen` lists them)"
+                            );
+                        }
+                        conn.close(1u32.into(), b"rejected");
+                    }
                     Err(e @ NetError::Incompatible { .. }) => {
-                        let name = trusted
+                        let member = trusted
                             .iter()
-                            .find(|(id, _)| id.ed25519 == *conn.remote_id().as_bytes())
-                            .map(|(_, name)| name.clone())
-                            .unwrap_or_default();
-                        warn!(member = %name, reason = %e, "turned a member away");
+                            .find(|(id, _)| id.ed25519 == *conn.remote_id().as_bytes());
+                        // Said once per member, not on each of its attempts.
+                        let first = member.is_none_or(|(id, _)| {
+                            turned_away.lock().is_ok_and(|mut told| told.insert(*id))
+                        });
+                        let name = member.map(|(_, name)| name.clone()).unwrap_or_default();
+                        if first {
+                            warn!(member = %name, reason = %e, "turned a member away");
+                        } else {
+                            debug!(member = %name, "turned the member away again");
+                        }
                         conn.close(1u32.into(), b"incompatible");
                     }
                     Err(e) => {
@@ -602,10 +706,12 @@ fn remember_version(
 ) {
     let said = match outcome {
         Ok(auth) => crate::PeerVersion {
+            name: auth.name.clone(),
             software: auth.software.clone(),
             protocol: auth.protocol,
         },
         Err(NetError::Incompatible { software, protocol }) => crate::PeerVersion {
+            name: None,
             software: software.clone(),
             protocol: *protocol,
         },
@@ -687,6 +793,7 @@ async fn watch_network(
 async fn report_local_discoveries(
     mut events: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>,
     trusted: HashMap<NodeIdentity, String>,
+    unknown: Arc<crate::unknown::UnknownList>,
 ) {
     use crate::lan::LanEvent;
     let name_of = |id: &EndpointId| {
@@ -699,7 +806,11 @@ async fn report_local_discoveries(
     let mut seen: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
     while let Some(event) = events.recv().await {
         match event {
-            LanEvent::Found { id, mut addrs } => {
+            LanEvent::Found {
+                id,
+                mut addrs,
+                identity,
+            } => {
                 addrs.sort();
                 match name_of(&id) {
                     Some(name) => {
@@ -708,9 +819,40 @@ async fn report_local_discoveries(
                             seen.insert(id, addrs);
                         }
                     }
-                    None => debug!(
-                        "mDNS saw a compadrix node that is not one of the configured members"
-                    ),
+                    None => {
+                        // Other software uses the same mDNS service; only a
+                        // record that carries a compadrix identity matching
+                        // its transport key is a compadrix machine.
+                        let claimed = identity
+                            .as_deref()
+                            .and_then(|text| text.parse::<NodeIdentity>().ok())
+                            .filter(|claimed| claimed.ed25519 == *id.as_bytes());
+                        let Some(claimed) = claimed else { continue };
+                        let at = crate::unknown::now();
+                        let new = unknown.note(crate::Unknown {
+                            identity: claimed.to_string(),
+                            name: None,
+                            version: None,
+                            checked: false,
+                            path: "lan".to_owned(),
+                            // An address on a network shared with this
+                            // machine says most about where it is.
+                            addr: addrs
+                                .iter()
+                                .find(|a| matches!(a.ip(), std::net::IpAddr::V4(ip) if ip.is_private()))
+                                .or(addrs.first())
+                                .map(|a| a.ip().to_string()),
+                            first_seen: at,
+                            last_seen: at,
+                            times: 0,
+                        });
+                        if new {
+                            info!(
+                                key = %claimed,
+                                "a machine that is not a member is on the local network (`compadrix seen` lists them)"
+                            );
+                        }
+                    }
                 }
             }
             LanEvent::Gone { id } => {

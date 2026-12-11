@@ -203,7 +203,7 @@ pkgs.testers.runNixOSTest {
             "journalctl -u compadrix.service | grep 'a copied build is now in use' | grep -q myapp-0.1.0",
             timeout=60,
         )
-        assert "1 in use: myapp-0.1.0 from publisher" in client.succeed("compadrix status")
+        assert "1 in use from publisher: myapp-0.1.0" in client.succeed("compadrix status")
         # Reported once, not on every look.
         client.succeed("systemctl start compadrix-usage.service")
         assert client.succeed("journalctl -u compadrix.service | grep -c 'a copied build is now in use'").strip() == "1"

@@ -112,6 +112,30 @@ services.compadrix = {
   accepted one.
 - Revoking or rotating a key is editing the line and redeploying.
 
+### Machines that are not members
+
+A member keeps a short list of machines it noticed but does not trust, so
+that a newcomer's key can be copied from `compadrix seen` instead of being
+sent around. A machine gets on the list in two ways:
+
+- **It knocked.** It tried to connect, directly or through a lighthouse. The
+  member reads its hello and checks the signature, which shows it holds the
+  keys of the identity it presents, and then refuses it as before. Nothing
+  is sent back, so the machine learns nothing about the member.
+- **It was seen on the local network.** Members announce their full identity
+  over mDNS. That is only a claim, apart from the transport key in it, and
+  is listed as not checked.
+
+A hello also carries what the sending machine calls itself, its host name.
+A machine only sends a hello to members it trusts, and a lighthouse's proof
+carries no name.
+
+The list is not trust: anyone who can reach a member can appear in it under
+any name, so the key has to be compared with its owner before it is added.
+It holds at most 32 machines, the least recently seen going first; at most
+20 strangers are heard per minute; it is kept across restarts. A lighthouse
+does not take part: it still knows nothing about members.
+
 ## Publishing
 
 ```nix

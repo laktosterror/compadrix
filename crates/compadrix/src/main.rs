@@ -87,6 +87,16 @@ enum Command {
         #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
         socket: Option<PathBuf>,
     },
+    /// List machines that are not members but were noticed: ones that
+    /// tried to connect, and ones that announced themselves on the local
+    /// network. Each comes with a line to paste into the configuration.
+    Seen {
+        #[arg(long, default_value = "127.0.0.1:37515")]
+        addr: SocketAddr,
+        /// Print the list as JSON instead, for scripts.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show this host, its lighthouses and the other members (on a
     /// lighthouse: its relay and identity service).
     ///
@@ -268,7 +278,7 @@ fn live_status(addr: SocketAddr) -> Result<()> {
 fn status(addr: SocketAddr, json: bool) -> Result<()> {
     let value = fetch_status(addr, false)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        say(&serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     let color = {
@@ -276,12 +286,43 @@ fn status(addr: SocketAddr, json: bool) -> Result<()> {
         std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
     };
     let (text, healthy) = status::render(&value, status::Style::new(color));
-    print!("{text}");
+    say(text.trim_end_matches('\n'));
     if healthy {
         Ok(())
     } else {
         Err(Unhealthy.into())
     }
+}
+
+/// Print a line to standard output. When the reader has stopped listening
+/// (`compadrix status --json | grep -q …`), leave quietly instead of
+/// failing: what it wanted, it has.
+fn say(text: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{text}").and_then(|()| out.flush())
+        && e.kind() == std::io::ErrorKind::BrokenPipe
+    {
+        std::process::exit(0);
+    }
+}
+
+/// `compadrix seen`: machines that are not members but were noticed.
+fn seen(addr: SocketAddr, json: bool) -> Result<()> {
+    // The quick answer is enough: the list does not depend on asking the
+    // members.
+    let value = fetch_status(addr, true)?;
+    if json {
+        let list = value.get("unknown").cloned().unwrap_or_default();
+        say(&serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    let color = {
+        use std::io::IsTerminal as _;
+        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    };
+    say(status::render_seen(&value, status::Style::new(color)).trim_end_matches('\n'));
+    Ok(())
 }
 
 /// What compadrix logs by default, for members and lighthouses alike.
@@ -450,7 +491,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Published { socket } => {
             let reply = hook_reply(socket, "list", &[])?;
             for root in &reply.roots {
-                println!("{}", root.path);
+                say(&root.path);
             }
             eprintln!(
                 "{} build(s), {} store path(s) shared",
@@ -459,6 +500,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::Seen { addr, json } => seen(addr, json),
         Command::Status { addr, json, live } => {
             use std::io::IsTerminal as _;
             if !live {

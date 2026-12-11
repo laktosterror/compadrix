@@ -117,6 +117,7 @@ For a build to be reused, both machines must evaluate the package to the
 | `compadrix status` | This machine, the other members and the lighthouses: connection, path, version and what each offers. Exits 2 when something needs attention. `--json` for scripts. |
 | `compadrix status --live` | The same, kept up to date until `q` or Ctrl-C, with recent events. |
 | `compadrix identity` | Print this machine's identity. `--lighthouse` for its lighthouse identity. |
+| `compadrix seen` | List machines that are not members but were noticed, each with a line to paste into the configuration. See below. |
 | `compadrix published` | List what this member shares. |
 | `compadrix publish <path>…` | Share store paths explicitly, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
@@ -132,6 +133,26 @@ For a build to be reused, both machines must evaluate the package to the
   public addresses, whether the router shows each lighthouse a different
   address (known only with two lighthouses), and a verdict such as `direct
   connections should work`, `outgoing UDP looks blocked` or `difficult NAT`.
+
+### Adding a newcomer without sending keys around
+
+A new machine does not have to send you its key. Once it has compadrix
+running with one existing member's key in its configuration, or simply sits
+on the same local network, it shows up on the members that noticed it:
+
+```console
+$ compadrix seen
+anna-laptop  knocked through vps 2m ago · key checked · compadrix 1.9.0
+  anna-laptop = { key = "cpx1…"; };
+```
+
+- `key checked` means the machine tried to connect and proved it holds that
+  key. `not checked` means it only announced the key on the local network.
+- The name is whatever the machine calls itself.
+- Being listed gives a machine nothing: it is refused exactly as before.
+  **Compare the key with its owner** (the first and last characters are
+  enough) before pasting the line under `services.compadrix.members`. On a
+  network you do not control, anyone can appear in this list under any name.
 
 ## Options worth knowing
 
@@ -176,6 +197,7 @@ updated at any time.
 | Stuck on the relay | `still connected through the relay after a minute: no direct path` |
 | Publishing | `published build=…`, `announced the change to the members that are up` |
 | Copies | `copied a published build build=… from=desktop` |
+| A newcomer | `a machine that is not a member tried to connect`, `… is on the local network` (once each; see `compadrix seen`) |
 | A copy saved work | `a copied build is now in use here: no download or build was needed` |
 | Fetching on demand | `Nix asked for a build a member offers`, `fetching path=… from=desktop` |
 | Network changes | `this machine's network changed: connecting to the members again` |

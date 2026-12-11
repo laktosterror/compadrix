@@ -261,11 +261,37 @@ async fn untrusted_client_is_rejected() {
         },
     );
     let client = node(&stranger, &[&pub_secret], false).await;
+    client.set_name("new-laptop");
+    assert!(publisher.unknown().is_empty());
+    for _ in 0..2 {
+        assert!(
+            client
+                .connect(&pub_secret.identity(), &addrs, true)
+                .await
+                .is_err()
+        );
+    }
+    // It learned nothing about the publisher.
+    assert!(client.peer_version(&pub_secret.identity()).is_none());
+
+    // The publisher noted who knocked: the key, proven by a signature, and
+    // what the machine calls itself. One entry, however often it tries.
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        seen = publisher.unknown();
+        if seen.first().is_some_and(|u| u.times == 2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let knock = &seen[0];
+    assert_eq!(knock.identity, stranger.identity().to_string());
+    assert_eq!(knock.name.as_deref(), Some("new-laptop"));
+    assert_eq!(knock.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert!(
-        client
-            .connect(&pub_secret.identity(), &addrs, true)
-            .await
-            .is_err()
+        knock.checked && knock.path == "direct" && knock.times == 2,
+        "{knock:?}"
     );
 
     client.close().await;

@@ -70,21 +70,44 @@ pub fn matching_pattern<'a>(name: &str, patterns: &'a [String]) -> Option<&'a st
     })
 }
 
-/// A store path name without its version, as Nix splits it: the version
-/// starts at the first dash that is followed by a digit.
-#[must_use]
-pub fn package_name(name: &str) -> &str {
+/// A store path name in three parts: what comes before the version, the
+/// version, and what comes after it. The version starts at the first dash
+/// followed by a digit, as Nix splits names, and ends at the next dash
+/// followed by a letter: `mylib-0.8.3-fish-completions` is `mylib`, `0.8.3`
+/// and `fish-completions`; `myapp-unstable-2026-01-02` is `myapp-unstable`
+/// and `2026-01-02`.
+fn split_name(name: &str) -> (&str, &str, &str) {
     let bytes = name.as_bytes();
-    (0..bytes.len().saturating_sub(1))
-        .find(|&i| bytes[i] == b'-' && bytes[i + 1].is_ascii_digit())
-        .map_or(name, |i| &name[..i])
+    let dash_then = |from: usize, digit: bool| {
+        (from..bytes.len().saturating_sub(1))
+            .find(|&i| bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() == digit)
+    };
+    let Some(start) = dash_then(0, true) else {
+        return (name, "", "");
+    };
+    match dash_then(start + 1, false) {
+        Some(end) => (&name[..start], &name[start + 1..end], &name[end + 1..]),
+        None => (&name[..start], &name[start + 1..], ""),
+    }
 }
 
-/// The version in a store path name: what follows the package name.
-/// Empty when the name carries none.
+/// The package a store path name belongs to: the name without its version.
+/// What follows the version stays part of it, so a build's extras
+/// (`mylib-0.8.3-fish-completions` is `mylib-fish-completions`) are
+/// packages of their own and not newer versions of the build itself. When
+/// in doubt this keeps two names apart, which costs a copy and loses none.
+#[must_use]
+pub fn package_name(name: &str) -> String {
+    match split_name(name) {
+        (before, _, "") => before.to_owned(),
+        (before, _, after) => format!("{before}-{after}"),
+    }
+}
+
+/// The version in a store path name. Empty when the name carries none.
 #[must_use]
 pub fn version_of(name: &str) -> &str {
-    name.get(package_name(name).len() + 1..).unwrap_or("")
+    split_name(name).1
 }
 
 /// Order two versions the way Nix does (`builtins.compareVersions`):
@@ -399,7 +422,7 @@ impl<S: Store> Publisher<S> {
     /// is another, even though the `publish` name `myapp` covers both.
     fn package_of(&self, root: &Root) -> String {
         let name = root.path.parse::<StorePath>().map(|p| p.name().to_owned());
-        package_name(&name.unwrap_or_default()).to_owned()
+        package_name(&name.unwrap_or_default())
     }
 
     /// The newest published build of each package.
@@ -964,6 +987,16 @@ mod tests {
         );
         assert_eq!(package_name("myapp"), "myapp");
         assert_eq!(package_name("myapp-"), "myapp-");
+        // What follows the version is part of the package, not of the
+        // version: a build and its extras are different packages.
+        assert_eq!(
+            package_name("mylib-0.8.3-fish-completions"),
+            "mylib-fish-completions"
+        );
+        assert_eq!(version_of("mylib-0.8.3-fish-completions"), "0.8.3");
+        assert_eq!(package_name("mylib-0.8.3"), "mylib");
+        assert_eq!(package_name("myapp-1.0-rc1"), "myapp-rc1");
+        assert_eq!(version_of("myapp-unstable-2026-01-02"), "2026-01-02");
     }
 
     #[tokio::test]

@@ -147,6 +147,7 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
             "addresses": app.peers.addresses(),
         },
         "reach": app.peers.reach(),
+        "unknown": app.peers.unknown(),
         "publishing": {
             "names": app.publish,
             "builds": roots.len(),

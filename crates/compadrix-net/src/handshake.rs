@@ -27,6 +27,8 @@ pub(crate) struct Authenticated {
     pub identity: NodeIdentity,
     /// The compadrix version the other side says it runs.
     pub software: Option<String>,
+    /// What it calls itself.
+    pub name: Option<String>,
     /// The protocol version it speaks; not necessarily ours.
     pub protocol: u16,
 }
@@ -53,31 +55,50 @@ const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
 async fn write_hello<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     hello: &Hello,
+    name: Option<&str>,
 ) -> Result<(), NetError> {
     let mut bytes = postcard::to_stdvec(hello)?;
     bytes.extend(postcard::to_stdvec(SOFTWARE)?);
+    // What this machine calls itself, for the other side to show.
+    bytes.extend(postcard::to_stdvec(name.unwrap_or(""))?);
     frame::write_bytes(w, &bytes).await
 }
 
-/// Read a hello and the version after it, if the sender added one.
-async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
-    r: &mut R,
-) -> Result<(Hello, Option<String>), NetError> {
-    let bytes = frame::read_bytes(r, MAX_HELLO_FRAME).await?;
-    let (hello, rest) = postcard::take_from_bytes::<Hello>(&bytes)?;
-    Ok((hello, software_in(rest)))
+/// A hello and what came after it.
+pub(crate) struct Said {
+    hello: Hello,
+    software: Option<String>,
+    name: Option<String>,
 }
 
-/// The version string in the bytes after a hello. It is not signed and only
-/// shown to the user, so anything unusual is dropped.
-fn software_in(rest: &[u8]) -> Option<String> {
-    let text: String = postcard::from_bytes(rest).ok()?;
-    let plain = !text.is_empty()
-        && text.len() <= 32
+/// Read a hello and the version after it, if the sender added one.
+async fn read_hello<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Said, NetError> {
+    let bytes = frame::read_bytes(r, MAX_HELLO_FRAME).await?;
+    let (hello, rest) = postcard::take_from_bytes::<Hello>(&bytes)?;
+    // Each of the two is there or not, depending on the sender's version.
+    let (software, rest) = match postcard::take_from_bytes::<String>(rest) {
+        Ok((text, rest)) => (plain(text, 32), rest),
+        Err(_) => (None, &[][..]),
+    };
+    let name = postcard::from_bytes::<String>(rest)
+        .ok()
+        .and_then(|text| plain(text, 63));
+    Ok(Said {
+        hello,
+        software,
+        name,
+    })
+}
+
+/// A version or a name sent along with a hello. Neither is signed and both
+/// are only shown to the user, so anything unusual is dropped.
+pub(crate) fn plain(text: String, max: usize) -> Option<String> {
+    let fine = !text.is_empty()
+        && text.len() <= max
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
-    plain.then_some(text)
+    fine.then_some(text)
 }
 
 fn exported(conn: &Connection) -> Result<[u8; 32], NetError> {
@@ -98,28 +119,41 @@ fn hello(secret: &SecretIdentity, domain: &str, ekm: &[u8; 32], protocol: u16) -
 fn check(
     conn: &Connection,
     trusted: &HashMap<NodeIdentity, String>,
-    (hello, software): &(Hello, Option<String>),
+    said: &Said,
     domain: &str,
     ekm: &[u8; 32],
 ) -> Result<Authenticated, NetError> {
+    let hello = &said.hello;
     let identity = NodeIdentity {
         ed25519: *conn.remote_id().as_bytes(),
         pq_hash: pq_fingerprint(&hello.mldsa87_public),
     };
-    if !trusted.contains_key(&identity) {
-        return Err(NetError::Untrusted);
-    }
-    compadrix_crypto::verify(
+    // The signature shows the other side holds both keys of that identity,
+    // whether or not it is one of ours.
+    let proven = compadrix_crypto::verify(
         &identity,
         &hello.mldsa87_public,
         domain,
         ekm,
         &hello.signature,
-    )
-    .map_err(|e| NetError::Handshake(e.to_string()))?;
+    );
+    if !trusted.contains_key(&identity) {
+        return Err(match proven {
+            // Not a member, but it is who it says it is: worth telling the
+            // user, who may want to add it.
+            Ok(()) => NetError::Unknown {
+                identity,
+                name: said.name.clone(),
+                software: said.software.clone(),
+            },
+            Err(_) => NetError::Untrusted,
+        });
+    }
+    proven.map_err(|e| NetError::Handshake(e.to_string()))?;
     Ok(Authenticated {
         identity,
-        software: software.clone(),
+        software: said.software.clone(),
+        name: said.name.clone(),
         protocol: hello.version,
     })
 }
@@ -135,6 +169,7 @@ pub(crate) async fn dial(
     secret: &SecretIdentity,
     trusted: &HashMap<NodeIdentity, String>,
     protocol: u16,
+    name: Option<&str>,
 ) -> Result<Authenticated, NetError> {
     let ekm = exported(conn)?;
     let run = async {
@@ -142,10 +177,21 @@ pub(crate) async fn dial(
             .open_bi()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        write_hello(&mut send, &hello(secret, DOMAIN_HELLO_DIAL, &ekm, protocol)).await?;
+        write_hello(
+            &mut send,
+            &hello(secret, DOMAIN_HELLO_DIAL, &ekm, protocol),
+            name,
+        )
+        .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
         let theirs = read_hello(&mut recv).await?;
-        check(conn, trusted, &theirs, DOMAIN_HELLO_ACCEPT, &ekm)?.compatible(protocol)
+        check(conn, trusted, &theirs, DOMAIN_HELLO_ACCEPT, &ekm)
+            // Whoever answered is not the member that was dialed.
+            .map_err(|e| match e {
+                NetError::Unknown { .. } => NetError::Untrusted,
+                other => other,
+            })?
+            .compatible(protocol)
     };
     tokio::time::timeout(TIMEOUT, run)
         .await
@@ -157,8 +203,12 @@ pub(crate) async fn accept(
     secret: &SecretIdentity,
     trusted: &HashMap<NodeIdentity, String>,
     protocol: u16,
+    name: Option<&str>,
+    // Whether to look at the hello of a machine that is not a member, to
+    // learn who knocked. Nothing is ever sent back to one.
+    hear_strangers: bool,
 ) -> Result<Authenticated, NetError> {
-    if !ed25519_trusted(conn, trusted) {
+    if !hear_strangers && !ed25519_trusted(conn, trusted) {
         return Err(NetError::Untrusted);
     }
     let ekm = exported(conn)?;
@@ -169,12 +219,18 @@ pub(crate) async fn accept(
             .map_err(|e| NetError::Stream(e.to_string()))?;
         let theirs = read_hello(&mut recv).await?;
         // Verify before revealing anything signed by us.
-        let peer = check(conn, trusted, &theirs, DOMAIN_HELLO_DIAL, &ekm)?;
+        let peer = check(conn, trusted, &theirs, DOMAIN_HELLO_DIAL, &ekm).map_err(|e| match e {
+            // A member's transport key with other signing keys is not a
+            // newcomer.
+            NetError::Unknown { .. } if ed25519_trusted(conn, trusted) => NetError::Untrusted,
+            other => other,
+        })?;
         // A trusted member on another protocol version still gets our
         // hello, so both sides can say which version the other runs.
         write_hello(
             &mut send,
             &hello(secret, DOMAIN_HELLO_ACCEPT, &ekm, protocol),
+            name,
         )
         .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
@@ -208,6 +264,8 @@ pub(crate) async fn lighthouse_prove(
                 &ekm,
                 PROTOCOL_VERSION,
             ),
+            // Anyone may ask a lighthouse for its proof: no name for them.
+            None,
         )
         .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
@@ -232,7 +290,8 @@ pub(crate) async fn lighthouse_verify(
             .accept_uni()
             .await
             .map_err(|e| NetError::Stream(e.to_string()))?;
-        let (theirs, software) = read_hello(&mut recv).await?;
+        let said = read_hello(&mut recv).await?;
+        let (theirs, software) = (said.hello, said.software);
         let identity = NodeIdentity {
             ed25519: *conn.remote_id().as_bytes(),
             pq_hash: pq_fingerprint(&theirs.mldsa87_public),

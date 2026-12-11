@@ -12,7 +12,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use compadrix_core::{Manifest, ManifestEntry, NodeIdentity, StoreHash, wire::Announcement};
@@ -151,6 +151,26 @@ pub struct LighthouseStatus {
     /// Seconds until the identity is checked again, when a check is due.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_in_secs: Option<u64>,
+}
+
+/// A machine that is not a member but was noticed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnknownStatus {
+    /// Its identity, as it would be written in the configuration.
+    pub identity: String,
+    /// What it calls itself; its own choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// It tried to connect and proved it holds the key. Otherwise it only
+    /// announced the key on the local network.
+    pub checked: bool,
+    /// Where it was seen, in words.
+    pub seen: String,
+    pub secs_ago: u64,
+    /// How many times it tried to connect.
+    pub times: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -897,6 +917,44 @@ impl Peers {
         self.node.direct_addrs()
     }
 
+    /// Machines that are not members but were noticed, newest first.
+    #[must_use]
+    pub fn unknown(&self) -> Vec<UnknownStatus> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.node
+            .unknown()
+            .into_iter()
+            // One that has since been added as a member, or is this
+            // machine itself, is no longer unknown.
+            .filter(|u| {
+                u.identity != self.me.to_string()
+                    && !self
+                        .peers
+                        .iter()
+                        .any(|p| p.identity.to_string() == u.identity)
+            })
+            .map(|u| UnknownStatus {
+                seen: match (u.path.as_str(), &u.addr) {
+                    ("lan", Some(addr)) => format!("on the local network, {addr}"),
+                    ("lan", None) => "on the local network".to_owned(),
+                    ("relay", Some(url)) => {
+                        format!("knocked through {}", self.lighthouse_name(url))
+                    }
+                    (_, Some(addr)) => format!("knocked from {addr}"),
+                    (_, None) => "knocked".to_owned(),
+                },
+                secs_ago: now.saturating_sub(u.last_seen),
+                identity: u.identity,
+                name: u.name,
+                version: u.version,
+                checked: u.checked,
+                times: u.times,
+            })
+            .collect()
+    }
+
     /// What this machine found out about its own network.
     #[must_use]
     pub fn reach(&self) -> compadrix_net::Reach {
@@ -1049,6 +1107,20 @@ impl Peers {
             refreshed_secs_ago: state.refreshed.map(|t| secs(now.duration_since(t))),
             refreshing: false,
         }
+    }
+
+    /// Ask the members that are not connected, whether or not an earlier
+    /// attempt just failed. Returns whether every member is connected now.
+    pub async fn greet(&self) -> bool {
+        {
+            let mut state = self.state.lock().await;
+            state.failed_until.clear();
+            state.refreshed = None;
+        }
+        self.refresh().await;
+        self.peers
+            .iter()
+            .all(|p| self.node.existing(&p.identity).is_some())
     }
 
     /// Start over with every member: after this machine's network changed,
