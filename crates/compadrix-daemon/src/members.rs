@@ -1,8 +1,8 @@
-//! The other nodes, what their publishers have built, and who can serve it.
+//! The other members, what their builders have built, and who can serve it.
 //!
-//! Every node may hold any published path, so every trusted node is asked
-//! what it offers. Manifests are signed by the publisher that built them; a
-//! node that merely passes one on does not need to be trusted for it.
+//! Every member may hold any published path, so every trusted member is asked
+//! what it offers. Manifests are signed by the builder that built them; a
+//! member that merely passes one on does not need to be trusted for it.
 
 use std::{
     collections::HashMap,
@@ -15,16 +15,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use compadrix_core::{Manifest, ManifestEntry, NodeIdentity, StoreHash, wire::Announcement};
-use compadrix_net::{NarReader, NetError, Node, PeerConn, verify_announcement};
+use compadrix_core::{Identity, Manifest, ManifestEntry, StoreHash, StorePath, wire::Announcement};
+use compadrix_net::{MemberConn, NarReader, NetError, Transport, verify_announcement};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, error, info, warn};
 
-use crate::{activity::Guarded, publisher::name_matches};
+use crate::{activity::Guarded, publishing::name_matches};
 
 /// How long a fetched index is considered fresh.
 const INDEX_TTL: Duration = Duration::from_secs(30);
-/// How long to leave an unreachable node alone.
+/// How long to leave an unreachable member alone.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// How often, and how many times, a missed announcement is tried again
 /// before waiting for the member to connect by itself.
@@ -32,43 +32,43 @@ const ANNOUNCE_RETRY: Duration = Duration::from_secs(15);
 const ANNOUNCE_RETRIES: usize = 4;
 /// How long to wait before asking again a lighthouse that did not answer.
 const LIGHTHOUSE_NO_ANSWER_RETRY: Duration = Duration::from_secs(15);
-/// How long this node waits for its own connection to a lighthouse before
+/// How long this member waits for its own connection to a lighthouse before
 /// it tries to use one.
 const RELAY_STARTUP_WAIT: Duration = Duration::from_secs(4);
 /// How long to wait before re-checking a lighthouse that failed its proof.
 const LIGHTHOUSE_RETRY: Duration = Duration::from_secs(300);
-/// Budget for contacting one node during a refresh.
+/// Budget for contacting one member during a refresh.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Another trusted node.
+/// Another trusted member.
 #[derive(Debug, Clone)]
-pub struct PeerSpec {
+pub struct MemberSpec {
     pub name: String,
-    pub identity: NodeIdentity,
+    pub identity: Identity,
     pub addrs: Vec<SocketAddr>,
-    /// Package name patterns accepted when built and signed by this node.
-    /// Empty: nothing this node builds is accepted. `*` accepts everything.
+    /// Package name patterns accepted when built and signed by this member.
+    /// Empty: nothing this member builds is accepted. `*` accepts everything.
     pub accept: Vec<String>,
 }
 
-/// A lighthouse this node may dial peers through.
+/// A lighthouse this member may dial members through.
 #[derive(Debug, Clone)]
 pub struct LighthouseSpec {
     pub name: String,
     pub url: String,
     /// Pinned identity; `None` means the lighthouse is used unverified.
-    pub key: Option<NodeIdentity>,
+    pub key: Option<Identity>,
 }
 
 #[derive(Debug, Clone)]
-pub struct PeerSettings {
+pub struct MemberSettings {
     /// Concurrent NAR downloads.
     pub max_downloads: usize,
-    /// Where to remember publishers' manifests and the highest version seen.
+    /// Where to remember builders' manifests and the highest version seen.
     pub state_dir: Option<PathBuf>,
 }
 
-impl Default for PeerSettings {
+impl Default for MemberSettings {
     fn default() -> Self {
         Self {
             max_downloads: 4,
@@ -97,7 +97,7 @@ pub struct MemberStatus {
     /// `direct` or `relay`, while connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<&'static str>,
-    /// The peer's address on a direct path, or the lighthouse's name on a
+    /// The member's address on a direct path, or the lighthouse's name on a
     /// relayed one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
@@ -226,7 +226,7 @@ fn explain_failed_proof(connected: bool, error: &NetError) -> (Proof, &'static s
     }
 }
 
-/// The newest verified manifest of one publisher.
+/// The newest verified manifest of one builder.
 #[derive(Debug, Clone)]
 pub struct Known {
     /// As received, with `have` cleared; can be passed on verbatim.
@@ -234,38 +234,40 @@ pub struct Known {
     pub manifest: Arc<Manifest>,
 }
 
-type KnownMap = HashMap<NodeIdentity, Known>;
+type KnownMap = HashMap<Identity, Known>;
 
 #[derive(Debug, Default)]
 struct Index {
-    /// Entry and the nodes that can serve it, in preference order.
-    entries: HashMap<StoreHash, (Arc<ManifestEntry>, Vec<NodeIdentity>)>,
-    offers: HashMap<NodeIdentity, usize>,
+    /// Entry and the members that can serve it, in preference order.
+    entries: HashMap<StoreHash, (Arc<ManifestEntry>, Vec<Identity>)>,
+    offers: HashMap<Identity, usize>,
 }
 
 #[derive(Debug, Default)]
 struct State {
-    conns: HashMap<NodeIdentity, PeerConn>,
-    failed_until: HashMap<NodeIdentity, Instant>,
+    conns: HashMap<Identity, MemberConn>,
+    failed_until: HashMap<Identity, Instant>,
     refreshed: Option<Instant>,
-    /// Highest manifest version ever accepted per publisher (persisted).
+    /// Highest manifest version ever accepted per builder (persisted).
     seen: HashMap<String, u64>,
+    /// What each member said it holds, the last time it answered.
+    offers: HashMap<Identity, Vec<StoreHash>>,
     proofs: Vec<(Proof, Option<Instant>)>,
     /// Why each lighthouse's identity is not verified, if it is not.
     proof_notes: Vec<Option<String>>,
     /// When each unreachable member last failed, and why.
-    errors: HashMap<NodeIdentity, (Instant, String)>,
+    errors: HashMap<Identity, (Instant, String)>,
     /// The version each lighthouse said it runs.
     lighthouse_versions: Vec<Option<String>>,
 }
 
 #[derive(Debug)]
-pub struct Peers {
-    node: Node,
-    me: NodeIdentity,
-    peers: Vec<PeerSpec>,
+pub struct Members {
+    transport: Transport,
+    me: Identity,
+    members: Vec<MemberSpec>,
     lighthouses: Vec<LighthouseSpec>,
-    settings: PeerSettings,
+    settings: MemberSettings,
     downloads: Arc<Semaphore>,
     state: Mutex<State>,
     index: RwLock<Arc<Index>>,
@@ -274,22 +276,35 @@ pub struct Peers {
     refresh_queued: AtomicBool,
     /// Counts announcements, so a retry stops when a newer one starts.
     announce_round: AtomicU64,
-    /// Members (positions in `peers`) not yet told about the latest change.
+    /// Members (positions in `members`) not yet told about the latest change.
     unannounced: std::sync::Mutex<std::collections::HashSet<usize>>,
+    /// When each member was last heard from, in Unix seconds, by identity.
+    /// Kept on disk: copies of a member's builds are let go once it has
+    /// been away for too long.
+    last_seen: std::sync::Mutex<HashMap<String, u64>>,
+    /// Goes up each time a list of builds is learned or dropped, whoever
+    /// asked. The copies follow it.
+    news: tokio::sync::watch::Sender<u64>,
 }
 
-fn known_file(dir: &std::path::Path, publisher: &NodeIdentity) -> PathBuf {
-    dir.join("known").join(format!("{publisher}.bin"))
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
-impl Peers {
-    /// `peers` must not include this node itself.
+fn known_file(dir: &std::path::Path, builder: &Identity) -> PathBuf {
+    dir.join("known").join(format!("{builder}.bin"))
+}
+
+impl Members {
+    /// `members` must not include this member itself.
     #[must_use]
     pub fn new(
-        node: Node,
-        peers: Vec<PeerSpec>,
+        transport: Transport,
+        members: Vec<MemberSpec>,
         lighthouses: Vec<LighthouseSpec>,
-        settings: PeerSettings,
+        settings: MemberSettings,
     ) -> Self {
         let seen = settings
             .state_dir
@@ -312,13 +327,13 @@ impl Peers {
             .collect();
         // Until a pinned lighthouse has proven itself, do not dial through it.
         for lighthouse in lighthouses.iter().filter(|l| l.key.is_some()) {
-            node.set_relay_trusted(&lighthouse.url, false);
+            transport.set_relay_trusted(&lighthouse.url, false);
         }
         let this = Self {
             downloads: Arc::new(Semaphore::new(settings.max_downloads.max(1))),
-            me: node.identity(),
-            node,
-            peers,
+            me: transport.identity(),
+            transport,
+            members,
             lighthouses,
             settings,
             state: Mutex::new(State {
@@ -334,8 +349,11 @@ impl Peers {
             refresh_queued: AtomicBool::new(false),
             announce_round: AtomicU64::new(0),
             unannounced: std::sync::Mutex::default(),
+            last_seen: std::sync::Mutex::default(),
+            news: tokio::sync::watch::Sender::new(0),
         };
         this.load_known();
+        this.load_last_seen();
         this
     }
 
@@ -343,22 +361,22 @@ impl Peers {
         self.index.read().map(|i| i.clone()).unwrap_or_default()
     }
 
-    /// The newest verified manifest of every publisher this node knows.
-    /// These can be passed on to other nodes.
+    /// The newest verified manifest of every builder this member knows.
+    /// These can be passed on to other members.
     #[must_use]
     pub fn known(&self) -> Arc<KnownMap> {
         self.known.read().map(|k| k.clone()).unwrap_or_default()
     }
 
-    fn accepts_from(&self, publisher: &NodeIdentity) -> bool {
-        self.peers
+    fn accepts_from(&self, builder: &Identity) -> bool {
+        self.members
             .iter()
-            .any(|p| p.identity == *publisher && !p.accept.is_empty())
+            .any(|p| p.identity == *builder && !p.accept.is_empty())
     }
 
-    /// Restore manifests remembered from earlier runs, so this node can
-    /// re-share right after starting. Files of nodes that are no longer
-    /// trusted publishers are removed.
+    /// Restore manifests remembered from earlier runs, so this member can
+    /// re-share right after starting. Files of members that are no longer
+    /// trusted builders are removed.
     fn load_known(&self) {
         let Some(dir) = self.settings.state_dir.as_ref().map(|d| d.join("known")) else {
             return;
@@ -371,12 +389,12 @@ impl Peers {
             let loaded = std::fs::read(file.path())
                 .ok()
                 .and_then(|bytes| postcard::from_bytes::<Announcement>(&bytes).ok())
-                .filter(|a| self.accepts_from(&a.publisher))
+                .filter(|a| self.accepts_from(&a.builder))
                 .and_then(|a| verify_announcement(&a).ok().map(|m| (a, m)));
             match loaded {
                 Some((announcement, manifest)) => {
                     known.insert(
-                        announcement.publisher,
+                        announcement.builder,
                         Known {
                             announcement,
                             manifest: Arc::new(manifest),
@@ -393,12 +411,41 @@ impl Peers {
         }
     }
 
+    /// `member` answered and its own list was not among what it sent: it
+    /// publishes nothing. A current member says so with an empty signed
+    /// list; one on 1.8 just leaves its list out once the last build is
+    /// withdrawn. Forget the list known, and do not take it back from
+    /// another member that still passes it on.
+    fn publishes_nothing(
+        &self,
+        member: &MemberSpec,
+        known: &mut KnownMap,
+        seen: &mut HashMap<String, u64>,
+        adopted: &mut bool,
+    ) {
+        let Some(old) = known.remove(&member.identity) else {
+            return;
+        };
+        info!(member = %member.name, "member no longer publishes anything");
+        seen.insert(
+            member.identity.to_string(),
+            old.manifest.version.saturating_add(1),
+        );
+        *adopted = true;
+        if let Some(dir) = &self.settings.state_dir {
+            let _ = std::fs::remove_file(known_file(dir, &member.identity));
+            if let Ok(bytes) = serde_json::to_vec(seen) {
+                let _ = std::fs::write(dir.join("seen-versions.json"), bytes);
+            }
+        }
+    }
+
     fn persist(&self, known: &Known, seen: &HashMap<String, u64>) {
         let Some(dir) = &self.settings.state_dir else {
             return;
         };
         let write = || -> std::io::Result<()> {
-            let file = known_file(dir, &known.announcement.publisher);
+            let file = known_file(dir, &known.announcement.builder);
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -410,7 +457,7 @@ impl Peers {
             std::fs::rename(seen_file.with_extension("tmp"), seen_file)
         };
         if let Err(e) = write() {
-            warn!(error = %e, "could not save a publisher manifest; it will be fetched again after a restart");
+            warn!(error = %e, "could not save a member's list of builds; it will be fetched again after a restart");
         }
     }
 
@@ -424,7 +471,7 @@ impl Peers {
             if same && state.proofs[i].0 == Proof::Verified {
                 state.proofs[i] = (Proof::Pending, None);
                 state.lighthouse_versions[i] = None;
-                self.node.set_relay_trusted(url, false);
+                self.transport.set_relay_trusted(url, false);
             }
         }
     }
@@ -449,10 +496,10 @@ impl Peers {
             if !due {
                 continue;
             }
-            if !self.node.relay_connected(&lighthouse.url) {
-                self.node.wait_online(RELAY_STARTUP_WAIT).await;
+            if !self.transport.relay_connected(&lighthouse.url) {
+                self.transport.wait_online(RELAY_STARTUP_WAIT).await;
             }
-            let outcome = match self.node.verify_lighthouse(&lighthouse.url, key).await {
+            let outcome = match self.transport.verify_lighthouse(&lighthouse.url, key).await {
                 Ok(version) => {
                     info!(
                         lighthouse = %lighthouse.name,
@@ -463,7 +510,7 @@ impl Peers {
                     Proof::Verified
                 }
                 Err(e) => {
-                    let connected = self.node.relay_connected(&lighthouse.url);
+                    let connected = self.transport.relay_connected(&lighthouse.url);
                     let (outcome, reason) = explain_failed_proof(connected, &e);
                     // Say so when it first fails and whenever the reason
                     // changes, not on every retry.
@@ -483,7 +530,7 @@ impl Peers {
             if outcome == Proof::Verified {
                 state.proof_notes[i] = None;
             }
-            self.node
+            self.transport
                 .set_relay_trusted(&lighthouse.url, outcome == Proof::Verified);
             let retry = match outcome {
                 Proof::NoAnswer => Some(Instant::now() + LIGHTHOUSE_NO_ANSWER_RETRY),
@@ -494,35 +541,40 @@ impl Peers {
         }
     }
 
-    async fn conn(&self, state: &mut State, spec: &PeerSpec) -> Result<PeerConn, NetError> {
-        // The node hands back a live connection in either direction, or
+    async fn conn(&self, state: &mut State, spec: &MemberSpec) -> Result<MemberConn, NetError> {
+        // The member hands back a live connection in either direction, or
         // dials.
-        let conn = self.node.connect(&spec.identity, &spec.addrs, true).await?;
+        let conn = self
+            .transport
+            .connect(&spec.identity, &spec.addrs, true)
+            .await?;
         state.conns.insert(spec.identity, conn.clone());
         Ok(conn)
     }
 
-    /// Take in one announcement from `from`. Returns the hashes that node
+    /// Take in one announcement from `from`. Returns the hashes that member
     /// offers, if the announcement is acceptable.
     fn absorb(
         &self,
-        from: &PeerSpec,
+        from: &MemberSpec,
         announcement: Announcement,
         known: &mut KnownMap,
         seen: &mut HashMap<String, u64>,
+        // Set when a list newer than the one known is taken in.
+        adopted: &mut bool,
     ) -> Option<Vec<StoreHash>> {
-        let publisher = announcement.publisher;
-        if publisher == self.me {
+        let builder = announcement.builder;
+        if builder == self.me {
             // Someone re-sharing our own builds; nothing to learn.
             return None;
         }
-        if !self.accepts_from(&publisher) {
+        if !self.accepts_from(&builder) {
             debug!(from = %from.name, "ignored builds signed by a member nothing is accepted from");
             return None;
         }
         // Unchanged manifests need no second signature check.
         if known
-            .get(&publisher)
+            .get(&builder)
             .is_some_and(|k| k.announcement.manifest == announcement.manifest)
         {
             return Some(announcement.have);
@@ -534,21 +586,21 @@ impl Peers {
                 return None;
             }
         };
-        let key = publisher.to_string();
+        let key = builder.to_string();
         let highest = seen.get(&key).copied().unwrap_or(0);
         if manifest.version < highest {
             // An older manifest (a slow re-sharer, or a replay). Never adopt
-            // it, but the node may still hold paths the current one lists.
+            // it, but the member may still hold paths the current one lists.
             debug!(from = %from.name, got = manifest.version, highest, "kept the newer manifest already known");
             return Some(announcement.have);
         }
-        if manifest.version > highest || !known.contains_key(&publisher) {
-            let publisher_name = self
-                .peers
+        if manifest.version > highest || !known.contains_key(&builder) {
+            let builder_name = self
+                .members
                 .iter()
-                .find(|p| p.identity == publisher)
+                .find(|p| p.identity == builder)
                 .map_or("?", |p| p.name.as_str());
-            info!(member = %publisher_name, paths = manifest.entries.len(), via = %from.name,
+            info!(member = %builder_name, paths = manifest.entries.len(), via = %from.name,
                 "learned what a member publishes");
             seen.insert(key, manifest.version);
             let have = announcement.have.clone();
@@ -560,32 +612,32 @@ impl Peers {
                 manifest: Arc::new(manifest),
             };
             self.persist(&entry, seen);
-            known.insert(publisher, entry);
+            known.insert(builder, entry);
+            *adopted = true;
             return Some(have);
         }
         Some(announcement.have)
     }
 
-    /// Ask every node what it offers, if the index is stale. Concurrent
-    /// callers share one refresh.
-    async fn refresh(&self) {
+    /// Ask every member what it offers, if the index is stale. Concurrent
+    /// callers share one refresh. Returns whether a newer list of builds
+    /// was learned from anyone.
+    async fn refresh(&self) -> bool {
         let mut state = self.state.lock().await;
         if state.refreshed.is_some_and(|t| t.elapsed() < INDEX_TTL) {
-            return;
+            return false;
         }
+        let mut adopted = false;
         // Right after start the connection to a lighthouse is still being
         // set up; dialing through it before then cannot work.
         if state.refreshed.is_none() && !self.lighthouses.is_empty() {
-            self.node.wait_online(RELAY_STARTUP_WAIT).await;
+            self.transport.wait_online(RELAY_STARTUP_WAIT).await;
         }
         self.check_lighthouses(&mut state).await;
         let now = Instant::now();
         let mut known = (*self.known()).clone();
         let mut seen = std::mem::take(&mut state.seen);
-        // Which node offers which hashes, in configuration order.
-        let mut offers: Vec<(NodeIdentity, Vec<StoreHash>)> = Vec::new();
-
-        for spec in &self.peers {
+        for spec in &self.members {
             if state
                 .failed_until
                 .get(&spec.identity)
@@ -599,23 +651,30 @@ impl Peers {
             };
             let result = match tokio::time::timeout(REFRESH_TIMEOUT, fetch).await {
                 Ok(r) => r,
-                Err(_) => Err(NetError::Timeout("node refresh")),
+                Err(_) => Err(NetError::Timeout("asking the member")),
             };
             match result {
                 Ok(announcements) => {
+                    self.saw(&spec.identity);
                     state.errors.remove(&spec.identity);
                     if state.failed_until.remove(&spec.identity).is_some() {
                         info!(member = %spec.name, "member is reachable again");
                     }
                     let mut have = Vec::new();
+                    if !announcements.iter().any(|a| a.builder == spec.identity) {
+                        self.publishes_nothing(spec, &mut known, &mut seen, &mut adopted);
+                    }
                     for announcement in announcements {
-                        if let Some(h) = self.absorb(spec, announcement, &mut known, &mut seen) {
+                        if let Some(h) =
+                            self.absorb(spec, announcement, &mut known, &mut seen, &mut adopted)
+                        {
                             have.extend(h);
                         }
                     }
-                    offers.push((spec.identity, have));
+                    state.offers.insert(spec.identity, have);
                 }
                 Err(e) => {
+                    state.offers.remove(&spec.identity);
                     // Closed, not only forgotten: a connection left half
                     // open after a network change gets in the way of the
                     // next attempt.
@@ -639,47 +698,171 @@ impl Peers {
             }
         }
         state.seen = seen;
-
-        let mut index = Index::default();
-        for (peer, have) in &offers {
-            index.offers.insert(*peer, have.len());
+        self.publish_index(&state.offers, known);
+        state.refreshed = Some(Instant::now());
+        if adopted {
+            self.news.send_modify(|n| *n += 1);
         }
-        let accepted = known.iter().flat_map(|(publisher, k)| {
-            // Only the packages this node accepts from that publisher,
-            // strictly by name: a path is not let in for being a dependency.
-            let accept = self
-                .peers
-                .iter()
-                .find(|p| p.identity == *publisher)
-                .map_or(&[][..], |p| p.accept.as_slice());
-            k.manifest
-                .entries
-                .iter()
-                .filter(move |e| name_matches(e.path.name(), accept))
-        });
-        for entry in accepted {
-            let hash = entry.path.hash();
-            let sources: Vec<NodeIdentity> = offers
-                .iter()
-                .filter(|(_, have)| have.contains(&hash))
-                .map(|(peer, _)| *peer)
-                .collect();
-            // A path nobody reachable holds is, right now, not available.
-            if !sources.is_empty() {
-                index
-                    .entries
-                    .entry(hash)
-                    .or_insert((Arc::new(entry.clone()), sources));
+        adopted
+    }
+
+    /// Ask one member, which has just said that something changed there,
+    /// and take in what it answers. Returns whether a newer list of builds
+    /// was learned. The other members are not asked: their answers stand.
+    pub async fn refresh_from(&self, member: &Identity) -> Option<bool> {
+        let Some(spec) = self.members.iter().find(|p| p.identity == *member) else {
+            return Some(false);
+        };
+        let mut state = self.state.lock().await;
+        let mut known = (*self.known()).clone();
+        let mut seen = std::mem::take(&mut state.seen);
+        let mut asked = true;
+        let mut adopted = false;
+        let fetch = async {
+            let conn = self.conn(&mut state, spec).await?;
+            conn.announcements().await
+        };
+        match tokio::time::timeout(REFRESH_TIMEOUT, fetch).await {
+            Ok(Ok(announcements)) => {
+                self.saw(&spec.identity);
+                state.errors.remove(&spec.identity);
+                state.failed_until.remove(&spec.identity);
+                let mut have = Vec::new();
+                if !announcements.iter().any(|a| a.builder == spec.identity) {
+                    self.publishes_nothing(spec, &mut known, &mut seen, &mut adopted);
+                }
+                for announcement in announcements {
+                    if let Some(h) =
+                        self.absorb(spec, announcement, &mut known, &mut seen, &mut adopted)
+                    {
+                        have.extend(h);
+                    }
+                }
+                state.offers.insert(spec.identity, have);
+            }
+            // The caller asks again. A connection that gave no answer may
+            // be half open after a network change: start afresh next time.
+            failed => {
+                asked = false;
+                if let Some(stale) = state.conns.remove(&spec.identity) {
+                    stale.close();
+                }
+                match failed {
+                    Ok(Err(e)) => {
+                        debug!(member = %spec.name, error = %e, "could not ask a member that had news");
+                    }
+                    _ => {
+                        debug!(member = %spec.name, "a member that had news did not answer in time")
+                    }
+                }
             }
         }
+        state.seen = seen;
+        self.publish_index(&state.offers, known);
+        if adopted {
+            self.news.send_modify(|n| *n += 1);
+        }
+        asked.then_some(adopted)
+    }
 
+    /// Follow what is learned about the members' builds: the value changes
+    /// each time a list is taken in or dropped.
+    pub fn news(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.news.subscribe()
+    }
+
+    /// Put together who can supply what, from the members' latest answers
+    /// and the lists of builds known, and make both current.
+    fn publish_index(&self, offers: &HashMap<Identity, Vec<StoreHash>>, known: KnownMap) {
+        let mut index = Index::default();
+        // In configuration order, so the first member listed is tried first.
+        let offers: Vec<(Identity, &Vec<StoreHash>)> = self
+            .members
+            .iter()
+            .filter_map(|p| offers.get(&p.identity).map(|have| (p.identity, have)))
+            .collect();
+        for (member, have) in &offers {
+            index.offers.insert(*member, have.len());
+        }
+        // Builders in configuration order too, so the choice below does not
+        // change from one run to the next.
+        let accepted = self
+            .members
+            .iter()
+            .filter_map(|p| Some((p, known.get(&p.identity)?)))
+            .flat_map(|(p, k)| {
+                // Only the packages this member accepts from that builder,
+                // strictly by name: a path is not let in for being a
+                // dependency.
+                k.manifest
+                    .entries
+                    .iter()
+                    .filter(|e| name_matches(e.path.name(), &p.accept))
+                    .map(|e| (p.identity, e))
+            });
+        // Paths whose entry can be served by the member that signed it.
+        let mut from_builder: std::collections::HashSet<StoreHash> =
+            std::collections::HashSet::new();
+        for (builder, entry) in accepted {
+            let hash = entry.path.hash();
+            let mut sources: Vec<Identity> = offers
+                .iter()
+                .filter(|(_, have)| have.contains(&hash))
+                .map(|(member, _)| *member)
+                .collect();
+            // A path nobody reachable holds is, right now, not available.
+            if sources.is_empty() {
+                continue;
+            }
+            // Two members can build the same path with different contents
+            // when a build is not reproducible. The contents must match
+            // the entry, so the member that signed it is asked first, and
+            // of two entries for a path one whose builder can be asked is
+            // preferred.
+            let reachable = sources.iter().position(|s| *s == builder);
+            if let Some(at) = reachable {
+                let first = sources.remove(at);
+                sources.insert(0, first);
+            }
+            if index.entries.contains_key(&hash)
+                && (reachable.is_none() || from_builder.contains(&hash))
+            {
+                continue;
+            }
+            if reachable.is_some() {
+                from_builder.insert(hash);
+            }
+            index
+                .entries
+                .insert(hash, (Arc::new(entry.clone()), sources));
+        }
         if let Ok(mut slot) = self.known.write() {
             *slot = Arc::new(known);
         }
         if let Ok(mut slot) = self.index.write() {
             *slot = Arc::new(index);
         }
-        state.refreshed = Some(Instant::now());
+    }
+
+    /// Whether some member that can be reached holds this build right now.
+    #[must_use]
+    pub fn offered(&self, hash: StoreHash) -> bool {
+        self.index().entries.contains_key(&hash)
+    }
+
+    /// Tell the other members that something changed here: a newer list of
+    /// builds was learned, or other builds are held now. One attempt each;
+    /// a member that is away asks by itself when it is back.
+    pub async fn tell_others(self: &Arc<Self>, except: Option<Identity>) {
+        let targets: Vec<usize> = (0..self.members.len())
+            .filter(|&i| Some(self.members[i].identity) != except)
+            // Only to members that are connected: this is news, not a
+            // reason to go looking for anyone.
+            .filter(|&i| self.transport.existing(&self.members[i].identity).is_some())
+            .collect();
+        if !targets.is_empty() {
+            let _ = self.announce_to(targets).await;
+        }
     }
 
     /// Ask every member again right away, whatever the age of the index.
@@ -696,28 +879,117 @@ impl Peers {
 
     /// Refresh after `member` got in touch. It is evidently up, so it is
     /// asked even if an earlier attempt to reach it failed a moment ago.
-    pub async fn refresh_after_word_from(&self, member: &NodeIdentity) {
+    pub async fn refresh_after_word_from(&self, member: &Identity) -> bool {
         {
             let mut state = self.state.lock().await;
             state.failed_until.remove(member);
             state.refreshed = None;
         }
-        self.refresh().await;
+        self.refresh().await
+    }
+
+    /// Note that `member` was heard from just now.
+    pub fn saw(&self, member: &Identity) {
+        let now = unix_now();
+        let Ok(mut seen) = self.last_seen.lock() else {
+            return;
+        };
+        let before = seen.insert(member.to_string(), now);
+        // Written down at most hourly per member: days matter, not seconds.
+        if before.is_none_or(|t| now.saturating_sub(t) >= 3600) {
+            self.write_last_seen(&seen);
+        }
+    }
+
+    /// When `member` was last heard from, in Unix seconds.
+    #[must_use]
+    pub fn last_seen(&self, member: &Identity) -> Option<u64> {
+        self.last_seen
+            .lock()
+            .ok()?
+            .get(&member.to_string())
+            .copied()
+    }
+
+    /// Read when members were last heard from. One that has no record yet
+    /// (a new member, or the first start with this version) counts as seen
+    /// now, so nothing is let go before its time.
+    fn load_last_seen(&self) {
+        let stored: HashMap<String, u64> = self
+            .settings
+            .state_dir
+            .as_ref()
+            .and_then(|d| std::fs::read(d.join("last-seen.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let now = unix_now();
+        let Ok(mut seen) = self.last_seen.lock() else {
+            return;
+        };
+        *seen = self
+            .members
+            .iter()
+            .map(|p| {
+                let id = p.identity.to_string();
+                let at = stored.get(&id).copied().unwrap_or(now);
+                (id, at)
+            })
+            .collect();
+        if *seen != stored {
+            self.write_last_seen(&seen);
+        }
+    }
+
+    fn write_last_seen(&self, seen: &HashMap<String, u64>) {
+        if let Some(dir) = &self.settings.state_dir
+            && let Ok(bytes) = serde_json::to_vec(seen)
+        {
+            let _ = std::fs::write(dir.join("last-seen.json"), bytes);
+        }
+    }
+
+    /// Members whose latest accepted build has the same name and version
+    /// as `path` but is another build: made from other inputs.
+    #[must_use]
+    pub fn same_name_elsewhere(&self, path: &StorePath) -> Vec<(String, StorePath)> {
+        self.known()
+            .iter()
+            .filter_map(|(builder, known)| {
+                let spec = self.members.iter().find(|p| p.identity == *builder)?;
+                known
+                    .manifest
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.latest
+                            && e.path != *path
+                            && e.path.name() == path.name()
+                            && name_matches(e.path.name(), &spec.accept)
+                    })
+                    .map(|e| (spec.name.clone(), e.path.clone()))
+            })
+            .collect()
+    }
+
+    /// This machine's own identity.
+    #[must_use]
+    pub const fn me(&self) -> Identity {
+        self.me
     }
 
     /// Every configured member.
     #[must_use]
-    pub fn member_identities(&self) -> Vec<NodeIdentity> {
-        self.peers.iter().map(|p| p.identity).collect()
+    pub fn member_identities(&self) -> Vec<Identity> {
+        self.members.iter().map(|p| p.identity).collect()
     }
 
-    /// The builds `publisher` currently publishes that this member accepts.
+    /// The builds `builder` currently publishes that this member accepts.
     #[must_use]
-    pub fn accepted_from(&self, publisher: &NodeIdentity) -> Vec<ManifestEntry> {
-        let Some(spec) = self.peers.iter().find(|p| p.identity == *publisher) else {
+    pub fn accepted_from(&self, builder: &Identity) -> Vec<ManifestEntry> {
+        let Some(spec) = self.members.iter().find(|p| p.identity == *builder) else {
             return Vec::new();
         };
-        self.known().get(publisher).map_or_else(Vec::new, |known| {
+        self.known().get(builder).map_or_else(Vec::new, |known| {
             known
                 .manifest
                 .entries
@@ -730,8 +1002,8 @@ impl Peers {
 
     /// The configured name of a member.
     #[must_use]
-    pub fn name_of(&self, member: &NodeIdentity) -> String {
-        self.peers
+    pub fn name_of(&self, member: &Identity) -> String {
+        self.members
             .iter()
             .find(|p| p.identity == *member)
             .map_or_else(|| "?".to_owned(), |p| p.name.clone())
@@ -747,13 +1019,13 @@ impl Peers {
         {
             let mut state = self.state.lock().await;
             if !self.lighthouses.is_empty() {
-                self.node.wait_online(RELAY_STARTUP_WAIT).await;
+                self.transport.wait_online(RELAY_STARTUP_WAIT).await;
             }
             self.check_lighthouses(&mut state).await;
         }
         let round = self.announce_round.fetch_add(1, Ordering::SeqCst) + 1;
-        let missed = self.announce_to((0..self.peers.len()).collect()).await;
-        let told = self.peers.len() - missed.len();
+        let missed = self.announce_to((0..self.members.len()).collect()).await;
+        let told = self.members.len() - missed.len();
         self.set_unannounced(round, &missed);
         if !missed.is_empty() {
             // A member that was out of reach just now (a network change, a
@@ -795,10 +1067,11 @@ impl Peers {
 
     /// A member connected to this one. If it missed the last announcement
     /// because it was away, it is told now.
-    pub fn member_arrived(self: &Arc<Self>, member: NodeIdentity) {
-        let Some(i) = self.peers.iter().position(|p| p.identity == member) else {
+    pub fn member_arrived(self: &Arc<Self>, member: Identity) {
+        let Some(i) = self.members.iter().position(|p| p.identity == member) else {
             return;
         };
+        self.saw(&member);
         let round = self.announce_round.load(Ordering::SeqCst);
         // Taken off the list first, so two connections in a row announce once.
         let was_waiting = self
@@ -811,7 +1084,7 @@ impl Peers {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             if this.announce_to(vec![i]).await.is_empty() {
-                info!(member = %this.peers[i].name, "announced the change to a member that came back");
+                info!(member = %this.members[i].name, "announced the change to a member that came back");
             } else if this.announce_round.load(Ordering::SeqCst) == round
                 && let Ok(mut waiting) = this.unannounced.lock()
             {
@@ -836,18 +1109,21 @@ impl Peers {
         }
     }
 
-    /// Announce to the members at these positions in `peers`, all at once;
+    /// Announce to the members at these positions in `members`, all at once;
     /// returns the ones that could not be told.
     async fn announce_to(self: &Arc<Self>, targets: Vec<usize>) -> Vec<usize> {
         let mut attempts = tokio::task::JoinSet::new();
         for i in targets {
             let this = Arc::clone(self);
             attempts.spawn(async move {
-                let spec = &this.peers[i];
+                let spec = &this.members[i];
                 let attempt = async {
                     // Dialed without holding the state: one member that
                     // does not answer must not hold up the others.
-                    let conn = this.node.connect(&spec.identity, &spec.addrs, true).await?;
+                    let conn = this
+                        .transport
+                        .connect(&spec.identity, &spec.addrs, true)
+                        .await?;
                     this.state
                         .lock()
                         .await
@@ -878,7 +1154,7 @@ impl Peers {
     }
 
     /// Find the verified manifest entry for a store hash that some
-    /// reachable node can serve.
+    /// reachable member can serve.
     pub async fn lookup(&self, hash: StoreHash) -> Option<Arc<ManifestEntry>> {
         self.refresh().await;
         self.index()
@@ -887,7 +1163,7 @@ impl Peers {
             .map(|(entry, _)| entry.clone())
     }
 
-    /// Open the NAR stream for a store hash from any node that offers it.
+    /// Open the NAR stream for a store hash from any member that offers it.
     pub async fn open_nar(&self, hash: StoreHash) -> Result<Option<(u64, NarReader)>, NetError> {
         self.refresh().await;
         let Some((entry, sources)) = self.index().entries.get(&hash).cloned() else {
@@ -902,7 +1178,7 @@ impl Peers {
 
         let mut last_error = None;
         for source in sources {
-            let Some(spec) = self.peers.iter().find(|s| s.identity == source) else {
+            let Some(spec) = self.members.iter().find(|s| s.identity == source) else {
                 continue;
             };
             let attempt = async {
@@ -935,7 +1211,7 @@ impl Peers {
     /// The direct addresses this member advertises to others.
     #[must_use]
     pub fn addresses(&self) -> Vec<SocketAddr> {
-        self.node.direct_addrs()
+        self.transport.direct_addrs()
     }
 
     /// Machines that are not members but were noticed, newest first.
@@ -944,7 +1220,7 @@ impl Peers {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        self.node
+        self.transport
             .unknown()
             .into_iter()
             // One that has since been added as a member, or is this
@@ -952,7 +1228,7 @@ impl Peers {
             .filter(|u| {
                 u.identity != self.me.to_string()
                     && !self
-                        .peers
+                        .members
                         .iter()
                         .any(|p| p.identity.to_string() == u.identity)
             })
@@ -979,7 +1255,7 @@ impl Peers {
     /// What this machine found out about its own network.
     #[must_use]
     pub fn reach(&self) -> compadrix_net::Reach {
-        self.node.reach()
+        self.transport.reach()
     }
 
     /// The name of the lighthouse at `url`, for showing relayed paths.
@@ -1048,16 +1324,16 @@ impl Peers {
         let secs = |d: Duration| d.as_secs();
         Status {
             members: self
-                .peers
+                .members
                 .iter()
                 .map(|spec| {
                     let published = known.get(&spec.identity).map(|k| &k.manifest.entries);
-                    let said = self.node.peer_version(&spec.identity);
+                    let said = self.transport.member_version(&spec.identity);
                     // In either direction: the member may have connected
                     // to this one without this one asking it anything yet.
-                    let conn = self.node.existing(&spec.identity);
+                    let conn = self.transport.existing(&spec.identity);
                     let conn = conn.as_ref();
-                    let path = conn.and_then(PeerConn::path);
+                    let path = conn.and_then(MemberConn::path);
                     let error = conn
                         .is_none()
                         .then(|| state.errors.get(&spec.identity))
@@ -1104,7 +1380,7 @@ impl Peers {
                 .zip(state.proofs.iter().zip(&state.proof_notes))
                 .zip(&state.lighthouse_versions)
                 .map(|((l, ((proof, retry_at), note)), version)| {
-                    let relay = self.node.relay_state(&l.url);
+                    let relay = self.transport.relay_state(&l.url);
                     LighthouseStatus {
                         version: version.clone(),
                         reason: note.clone(),
@@ -1139,9 +1415,9 @@ impl Peers {
             state.refreshed = None;
         }
         self.refresh().await;
-        self.peers
+        self.members
             .iter()
-            .all(|p| self.node.existing(&p.identity).is_some())
+            .all(|p| self.transport.existing(&p.identity).is_some())
     }
 
     /// Start over with every member: after this machine's network changed,
@@ -1159,7 +1435,7 @@ impl Peers {
         self.refresh().await;
     }
 
-    /// Drop all peer connections.
+    /// Drop all member connections.
     pub async fn close(&self) {
         let mut state = self.state.lock().await;
         for conn in state.conns.values() {

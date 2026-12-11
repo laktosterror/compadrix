@@ -55,8 +55,15 @@
           vm-mdns = import ./nix/vm-test-mdns.nix { inherit self pkgs; };
           vm-acme = import ./nix/vm-test-acme.nix { inherit self pkgs; };
           vm-container = import ./nix/vm-test-container.nix { inherit self pkgs; };
+          vm-five = import ./nix/vm-test-five.nix { inherit self pkgs; };
         }
       );
+
+      # Trying to break things on purpose; see nix/chaos.nix.
+      chaos.x86_64-linux = import ./nix/chaos.nix {
+        inherit self crane;
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
 
       nixosModules = rec {
         compadrix = import ./nix/module.nix self;

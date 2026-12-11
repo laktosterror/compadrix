@@ -16,7 +16,6 @@ let
   # service, state directory and identity.
   runMember = cfg.member.enable;
   runLighthouse = lh.enable;
-  publishes = cfg.publish != [ ];
 
   stateDir = "/var/lib/compadrix";
   hookSocket = "/run/compadrix-hook.sock";
@@ -128,7 +127,7 @@ in
       openFirewall = mkOption {
         type = types.bool;
         default = false;
-        description = "Open the peer port (nodes) or relay ports (lighthouse).";
+        description = "Open the ports a member needs, or the relay ports of a lighthouse.";
       };
 
       idleTimeout = mkOption {
@@ -213,7 +212,7 @@ in
         rateLimit = mkOption {
           type = types.nullOr types.ints.positive;
           default = 10 * 1024 * 1024;
-          description = "Per-client relay rate limit in bytes per second.";
+          description = "Relay rate limit per member in bytes per second.";
         };
         quota = mkOption {
           type = types.nullOr types.ints.positive;
@@ -229,7 +228,7 @@ in
           type = types.nullOr types.path;
           default = null;
           description = ''
-            File with a shared token every client must present. Give nodes
+            File with a shared token every member must present. Give members
             the same token through `lighthouses.<name>.tokenFile`.
           '';
         };
@@ -360,6 +359,11 @@ in
       nix.extraOptions = ''
         !include ${stateDir}/nix.conf
       '';
+      # A machine never depends on the others. If a member offers a build
+      # and the download then fails (it went away, the network dropped),
+      # Nix must build it here instead of giving up, which is what it does
+      # by default when a substitute fails.
+      nix.settings.fallback = lib.mkDefault true;
       # The daemon runs as its own user and asks Nix about store paths and
       # GC roots. On hosts that restrict `allowed-users` it must be let in;
       # `extra-` appends to that list instead of replacing it.
@@ -378,7 +382,11 @@ in
       );
     })
 
-    (mkIf (runMember && publishes) {
+    # Every member hears of its own builds: one that publishes shares
+    # them, and any member can then say when it had to build something a
+    # member already has under the same name (different inputs), which is
+    # the usual reason for a build where a fetch was expected.
+    (mkIf runMember {
       nix.settings.post-build-hook = hook;
     })
 

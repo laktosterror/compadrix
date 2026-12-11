@@ -1,5 +1,5 @@
-//! What this node serves to its peers: its own builds (if it publishes) and
-//! any other publisher's paths it holds in its store.
+//! What this member serves to its members: its own builds (if it publishes) and
+//! any other builder's paths it holds in its store.
 
 use std::{
     collections::HashMap,
@@ -7,30 +7,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-use compadrix_core::{NodeIdentity, StoreHash, StorePath, wire::Announcement};
+use compadrix_core::{Identity, StoreHash, StorePath, wire::Announcement};
 use compadrix_net::{Handler, NarReader};
 use compadrix_store::Store;
 use tracing::{debug, info, warn};
 
 use crate::{
     activity::{Activity, Guarded},
-    peers::Peers,
-    publisher::Publisher,
+    members::Members,
+    publishing::Publishing,
     replicate::Replicator,
 };
 
 /// How long the answer to "which of these paths do I hold" is reused.
-const HAVE_TTL: Duration = Duration::from_secs(30);
+// Short: a build fetched a moment ago should be offered to the next member
+// that asks, not half a minute later.
+const HAVE_TTL: Duration = Duration::from_secs(5);
 
-type HaveCache = HashMap<NodeIdentity, (u64, Instant, Vec<StoreHash>)>;
+type HaveCache = HashMap<Identity, (u64, Instant, Vec<StoreHash>)>;
 
 pub struct Sharing<S> {
-    publisher: Option<Arc<Publisher<S>>>,
-    peers: Arc<Peers>,
+    publishing: Option<Arc<Publishing<S>>>,
+    members: Arc<Members>,
     store: Arc<S>,
     activity: Activity,
     replicator: Arc<Replicator<S>>,
-    /// Per publisher: manifest version, when checked, hashes held.
+    /// Per builder: manifest version, when checked, hashes held.
     have: Mutex<HaveCache>,
 }
 
@@ -42,15 +44,15 @@ impl<S> std::fmt::Debug for Sharing<S> {
 
 impl<S: Store> Sharing<S> {
     pub fn new(
-        publisher: Option<Arc<Publisher<S>>>,
-        peers: Arc<Peers>,
+        publishing: Option<Arc<Publishing<S>>>,
+        members: Arc<Members>,
         store: Arc<S>,
         activity: Activity,
         replicator: Arc<Replicator<S>>,
     ) -> Self {
         Self {
-            publisher,
-            peers,
+            publishing,
+            members,
             store,
             activity,
             replicator,
@@ -58,18 +60,9 @@ impl<S: Store> Sharing<S> {
         }
     }
 
-    /// Which paths of `publisher`'s manifest are valid in the local store.
-    async fn held(
-        &self,
-        publisher: NodeIdentity,
-        version: u64,
-        paths: Vec<StorePath>,
-    ) -> Vec<StoreHash> {
-        if let Some((v, at, held)) = self
-            .have
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&publisher).cloned())
+    /// Which paths of `builder`'s manifest are valid in the local store.
+    async fn held(&self, builder: Identity, version: u64, paths: Vec<StorePath>) -> Vec<StoreHash> {
+        if let Some((v, at, held)) = self.have.lock().ok().and_then(|c| c.get(&builder).cloned())
             && v == version
             && at.elapsed() < HAVE_TTL
         {
@@ -83,40 +76,42 @@ impl<S: Store> Sharing<S> {
             }
         };
         if let Ok(mut cache) = self.have.lock() {
-            cache.insert(publisher, (version, Instant::now(), held.clone()));
+            cache.insert(builder, (version, Instant::now(), held.clone()));
         }
         held
     }
 }
 
 impl<S: Store> Handler for Sharing<S> {
-    async fn connected(&self, from: NodeIdentity) {
-        self.peers.member_arrived(from);
+    async fn connected(&self, from: Identity) {
+        self.members.member_arrived(from);
     }
 
-    async fn notified(&self, from: NodeIdentity) {
-        info!(member = %self.peers.name_of(&from), "member announced that its published builds changed");
+    async fn notified(&self, from: Identity) {
+        info!(member = %self.members.name_of(&from), "member announced that its published builds changed");
         // A copy fetched here makes the held paths change: forget the cache.
         if let Ok(mut have) = self.have.lock() {
             have.clear();
         }
         // Also when no copy is made (replicate off, or on battery): the
         // next time Nix asks, the answer must include the new build.
-        self.peers.forget_answers().await;
+        self.members.forget_answers().await;
         self.replicator.announced(from);
     }
 
     async fn announcements(&self) -> Vec<Announcement> {
         let _guard = self.activity.guard();
         let mut out = Vec::new();
-        if let Some(publisher) = &self.publisher {
-            let own = publisher.announcement();
-            // Nothing published, nothing to announce.
-            if !own.have.is_empty() {
+        if let Some(publishing) = &self.publishing {
+            let own = publishing.announcement();
+            // A member that has never published has nothing to say. One
+            // that withdrew its last build does: the others hold its
+            // earlier list until a newer, empty one replaces it.
+            if !own.have.is_empty() || publishing.manifest().version > 0 {
                 out.push(own);
             }
         }
-        for (id, known) in self.peers.known().iter() {
+        for (id, known) in self.members.known().iter() {
             let paths = known
                 .manifest
                 .entries
@@ -124,27 +119,28 @@ impl<S: Store> Handler for Sharing<S> {
                 .map(|e| e.path.clone())
                 .collect();
             let have = self.held(*id, known.manifest.version, paths).await;
-            if !have.is_empty() {
-                out.push(Announcement {
-                    have,
-                    ..known.announcement.clone()
-                });
-            }
+            // Passed on even when none of it is held here: a member that
+            // cannot reach the builder learns this way what it publishes
+            // now, and that something was withdrawn.
+            out.push(Announcement {
+                have,
+                ..known.announcement.clone()
+            });
         }
         out
     }
 
-    async fn nar(&self, hash: StoreHash, from: NodeIdentity) -> Option<(u64, NarReader)> {
+    async fn nar(&self, hash: StoreHash, from: Identity) -> Option<(u64, NarReader)> {
         let guard = self.activity.guard();
-        let to = self.peers.name_of(&from);
-        if let Some(publisher) = &self.publisher
-            && let Some((size, reader)) = publisher.open(hash).await
+        let to = self.members.name_of(&from);
+        if let Some(publishing) = &self.publishing
+            && let Some((size, reader)) = publishing.open(hash).await
         {
-            info!(build = %publisher.name_of(hash).unwrap_or_default(), %to, bytes = size, "sending a build this member published");
+            info!(build = %publishing.name_of(hash).unwrap_or_default(), %to, bytes = size, "sending a build this member published");
             return Some((size, Box::pin(Guarded::new(reader, guard))));
         }
-        // Only ever serve what a trusted publisher's manifest lists.
-        let known = self.peers.known();
+        // Only ever serve what a trusted builder's manifest lists.
+        let known = self.members.known();
         let entry = known.values().find_map(|k| k.manifest.get(hash))?;
         let valid = self
             .store

@@ -110,7 +110,7 @@ fn compadrix_ends_use_mlkem768_without_retry() {
 }
 
 #[test]
-fn node_works_with_a_standard_server() {
+fn member_works_with_a_standard_server() {
     // Such as a reverse proxy that terminates TLS in front of a lighthouse.
     let (group, flights) = handshake(compadrix_net::crypto_provider(), standard_only()).unwrap();
     assert_eq!(group, kx::GROUP);

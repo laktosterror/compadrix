@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::{manifest::ManifestEntry, nix32, store_path::STORE_DIR};
 
 /// `/nix-cache-info` body. Priority 50 sorts *after* cache.nixos.org (40): Nix
-/// only asks compadrix for paths upstream does not have, so a publisher can
+/// only asks compadrix for paths upstream does not have, so a builder can
 /// never shadow an upstream path.
 pub const CACHE_INFO: &str = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
 

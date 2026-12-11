@@ -29,10 +29,10 @@ in
               "mytool"
             ];
             description = ''
-              Packages accepted when this node built and signed them. A name
+              Packages accepted when this member built and signed them. A name
               matches as in {option}`services.compadrix.publish`; `*` is a
-              wildcard, and `[ "*" ]` accepts everything the node signs.
-              Empty: nothing this node builds is accepted. Matching is
+              wildcard, and `[ "*" ]` accepts everything the member signs.
+              Empty: nothing this member builds is accepted. Matching is
               strict: a dependency with another name must be listed too.
             '';
           };
@@ -46,7 +46,7 @@ in
             type = types.listOf types.str;
             default = [ ];
             example = [ "192.168.1.10:37516" ];
-            description = "Optional known `ip:port` addresses of the node.";
+            description = "Optional known `ip:port` addresses of the member.";
           };
         };
       }
@@ -55,7 +55,7 @@ in
 
   lighthouses = mkOption {
     default = { };
-    description = "Lighthouses used to reach nodes outside the LAN.";
+    description = "Lighthouses used to reach members on other networks.";
     type = types.attrsOf (
       types.submodule {
         options = {
@@ -70,7 +70,7 @@ in
             description = ''
               Identity printed by `compadrix identity` on the lighthouse.
               When set, the lighthouse must prove it holds this key before
-              any peer is dialed through it.
+              any member is dialed through it.
             '';
           };
           tokenFile = mkOption {
@@ -96,7 +96,7 @@ in
       "mytool"
     ];
     description = ''
-      Package names this node publishes. A build output is
+      Package names this member publishes. A build output is
       published when its name is `<name>` or starts with `<name>-`,
       together with the paths in its closure that carry one of these names
       (for example `<name>-deps`) and are not available upstream. A name
@@ -147,19 +147,19 @@ in
   peerPort = mkOption {
     type = types.port;
     default = 37516;
-    description = "UDP port this node accepts peer connections on.";
+    description = "UDP port this member accepts connections from other members on.";
   };
 
   mdns = mkOption {
     type = types.bool;
     default = true;
-    description = "Find and announce nodes on the local network with mDNS.";
+    description = "Find other members on the local network, and be found, with mDNS.";
   };
 
   maxDownloads = mkOption {
     type = types.ints.positive;
     default = 4;
-    description = "Concurrent downloads from peers.";
+    description = "Concurrent downloads from other members.";
   };
 
 
@@ -170,13 +170,25 @@ in
       "on-ac"
       "always"
     ];
-    default = "on-ac";
+    default = "off";
     description = ''
       When this member fetches a copy of builds that other members announce,
       so it has them already and can serve them after the builder has gone
-      away. `on-ac` copies while on mains power; `off` only fetches what the
-      local Nix asks for. Only builds accepted from the announcing member are
+      away. `off` only fetches what the local Nix asks for; `on-ac` also
+      copies while on mains power; `always` suits a machine that is always
+      on and keeps the latest builds available for the others. Only builds accepted from the announcing member are
       copied, and copies are dropped when it withdraws them.
+    '';
+  };
+
+  keepCopiesDays = mkOption {
+    type = types.nullOr types.ints.positive;
+    default = 30;
+    description = ''
+      How many days copies of a member's builds are kept after that member
+      was last seen. After that they are unpinned, and Nix removes them at
+      its next garbage collection unless this machine uses them itself.
+      `null` keeps them for as long as the member lists them.
     '';
   };
 
@@ -198,13 +210,13 @@ in
     ];
     default = "on-ac";
     description = ''
-      When the daemon keeps running, and sharing with other nodes, although
+      When the daemon keeps running, and sharing with other members, although
       nothing is happening. `on-ac` stays up on mains power and exits when
       idle on battery; `never` shares only while this machine is fetching.
     '';
   };
 
-  # Rendered node configuration (not for lighthouse mode).
+  # The member's rendered configuration (not for a lighthouse).
   nodeSettings =
     {
       stateDir,
@@ -244,6 +256,7 @@ in
       stay_awake = cfg.stayAwake;
       replicate = cfg.replicate;
       replicate_only = cfg.replicateOnly;
+      keep_copies_days = cfg.keepCopiesDays;
     }
     // lib.optionalAttrs (cfg.idleTimeout != null) { idle_timeout_secs = cfg.idleTimeout; };
 }

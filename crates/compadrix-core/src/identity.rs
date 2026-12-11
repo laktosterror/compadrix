@@ -1,4 +1,4 @@
-//! The `cpx1…` node identity string.
+//! The `cpx1…` member identity string.
 //!
 //! `cpx1 || base32( ed25519_pk[32] || sha3-256(mldsa87_pk)[32] )`
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const PREFIX: &str = "cpx1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct NodeIdentity {
+pub struct Identity {
     /// Ed25519 public key; also the iroh endpoint id.
     pub ed25519: [u8; 32],
     /// SHA3-256 of the encoded ML-DSA-87 public key.
@@ -21,7 +21,7 @@ pub struct NodeIdentity {
 #[error("invalid compadrix identity (expected `cpx1…`)")]
 pub struct IdentityParseError;
 
-impl fmt::Display for NodeIdentity {
+impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut raw = [0u8; 64];
         raw[..32].copy_from_slice(&self.ed25519);
@@ -34,14 +34,14 @@ impl fmt::Display for NodeIdentity {
     }
 }
 
-impl fmt::Debug for NodeIdentity {
+impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.to_string();
-        write!(f, "NodeIdentity({}…)", &s[..16])
+        write!(f, "Identity({}…)", &s[..16])
     }
 }
 
-impl FromStr for NodeIdentity {
+impl FromStr for Identity {
     type Err = IdentityParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let body = s.strip_prefix(PREFIX).ok_or(IdentityParseError)?;
@@ -68,25 +68,25 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let id = NodeIdentity {
+        let id = Identity {
             ed25519: [7; 32],
             pq_hash: [9; 32],
         };
         let s = id.to_string();
         assert!(s.starts_with("cpx1"));
         assert_eq!(s.len(), 4 + 103);
-        assert_eq!(s.parse::<NodeIdentity>().unwrap(), id);
+        assert_eq!(s.parse::<Identity>().unwrap(), id);
     }
 
     #[test]
     fn rejects() {
-        assert!("cpx2abc".parse::<NodeIdentity>().is_err());
-        assert!("cpx1abc".parse::<NodeIdentity>().is_err());
-        let s = NodeIdentity {
+        assert!("cpx2abc".parse::<Identity>().is_err());
+        assert!("cpx1abc".parse::<Identity>().is_err());
+        let s = Identity {
             ed25519: [7; 32],
             pq_hash: [9; 32],
         }
         .to_string();
-        assert!(s.to_ascii_uppercase().parse::<NodeIdentity>().is_err());
+        assert!(s.to_ascii_uppercase().parse::<Identity>().is_err());
     }
 }

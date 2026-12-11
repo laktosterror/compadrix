@@ -1,4 +1,4 @@
-//! Publisher state: which store paths this node shares, and the signed
+//! Publishing state: which store paths this member shares, and the signed
 //! manifest describing them.
 //!
 //! The source of truth is a list of *roots* (the build outputs that were
@@ -25,7 +25,7 @@ use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::UnixListener,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Whether `name` matches a `*` wildcard pattern (`*` matches any run of
 /// characters, including none).
@@ -110,6 +110,34 @@ pub fn version_of(name: &str) -> &str {
     split_name(name).1
 }
 
+/// The published builds as far as their pins tell: one link per build in
+/// the `gcroots` directory, named after the store path, aged by the link.
+fn roots_from_pins(dir: &std::path::Path) -> Vec<Root> {
+    let Ok(links) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<Root> = links
+        .flatten()
+        .filter_map(|link| {
+            let base = link.file_name().to_string_lossy().into_owned();
+            let path = StorePath::from_basename(&base).ok()?;
+            let published_at = link
+                .path()
+                .symlink_metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or_else(unix_now, |d| d.as_secs());
+            Some(Root {
+                path: path.to_string(),
+                published_at,
+            })
+        })
+        .collect();
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots
+}
+
 /// Order two versions the way Nix does (`builtins.compareVersions`):
 /// component by component, numbers by value, `pre` before anything, and a
 /// number after a word.
@@ -186,7 +214,7 @@ pub struct Root {
 }
 
 #[derive(Debug, Clone)]
-pub struct PublisherSettings {
+pub struct PublishSettings {
     /// Package name patterns published automatically by the build hook.
     pub patterns: Vec<String>,
     /// Paths signed by a key with one of these names are upstream.
@@ -208,10 +236,10 @@ struct Current {
     roots: Vec<Root>,
 }
 
-pub struct Publisher<S> {
+pub struct Publishing<S> {
     store: Arc<S>,
     secret: Arc<SecretIdentity>,
-    settings: PublisherSettings,
+    settings: PublishSettings,
     current: RwLock<Arc<Current>>,
     /// Remembered answers from upstream caches.
     upstream_cache: Mutex<HashMap<StoreHash, bool>>,
@@ -221,9 +249,9 @@ pub struct Publisher<S> {
     write_lock: tokio::sync::Mutex<()>,
 }
 
-impl<S> std::fmt::Debug for Publisher<S> {
+impl<S> std::fmt::Debug for Publishing<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Publisher")
+        f.debug_struct("Publishing")
             .field("settings", &self.settings)
             .finish_non_exhaustive()
     }
@@ -239,12 +267,12 @@ fn sign(secret: &SecretIdentity, manifest: Manifest, roots: Vec<Root>) -> Arc<Cu
     })
 }
 
-impl<S: Store> Publisher<S> {
+impl<S: Store> Publishing<S> {
     /// Load persisted state (if any) from the state directory.
     pub fn load(
         store: Arc<S>,
         secret: Arc<SecretIdentity>,
-        settings: PublisherSettings,
+        settings: PublishSettings,
     ) -> Result<Self> {
         let manifest_file = settings.state_dir.join("manifest.bin");
         let manifest = match std::fs::read(&manifest_file) {
@@ -268,8 +296,25 @@ impl<S: Store> Publisher<S> {
         };
         let roots_file = settings.state_dir.join("roots.json");
         let roots: Vec<Root> = match std::fs::read(&roots_file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("corrupt root list at {}", roots_file.display()))?,
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(roots) => roots,
+                // A damaged list must not keep the whole member from
+                // starting: it would stop fetching too. Every published
+                // build is also pinned by a link in `gcroots`, so the list
+                // is put together again from those.
+                Err(e) => {
+                    let aside = roots_file.with_extension("json.damaged");
+                    let _ = std::fs::rename(&roots_file, &aside);
+                    let recovered = roots_from_pins(&settings.state_dir.join("gcroots"));
+                    error!(
+                        error = %e,
+                        kept = %aside.display(),
+                        recovered = recovered.len(),
+                        "the list of published builds was unreadable; rebuilt it from the pinned builds"
+                    );
+                    recovered
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", roots_file.display())),
         };
@@ -277,7 +322,7 @@ impl<S: Store> Publisher<S> {
             version = manifest.version,
             paths = manifest.entries.len(),
             builds = roots.len(),
-            "loaded what this node publishes"
+            "loaded what this member publishes"
         );
         Ok(Self {
             current: RwLock::new(sign(&secret, manifest, roots)),
@@ -595,13 +640,13 @@ impl<S: Store> Publisher<S> {
     }
 }
 
-impl<S: Store> Publisher<S> {
-    /// This node's own manifest, as announced to peers.
+impl<S: Store> Publishing<S> {
+    /// This member's own manifest, as announced to members.
     #[must_use]
     pub fn announcement(&self) -> Announcement {
         let current = self.current();
         Announcement {
-            publisher: self.secret.identity(),
+            builder: self.secret.identity(),
             mldsa87_public: self.secret.mldsa87_public().to_vec(),
             manifest: current.signed.clone(),
             have: current
@@ -613,7 +658,7 @@ impl<S: Store> Publisher<S> {
         }
     }
 
-    /// Name of a path this node published, for logging.
+    /// Name of a path this member published, for logging.
     #[must_use]
     pub fn name_of(&self, hash: StoreHash) -> Option<String> {
         self.current()
@@ -622,7 +667,7 @@ impl<S: Store> Publisher<S> {
             .map(|e| e.path.name().to_owned())
     }
 
-    /// Open the NAR of a path this node published.
+    /// Open the NAR of a path this member published.
     pub async fn open(&self, hash: StoreHash) -> Option<(u64, NarReader)> {
         // Only ever serve what the manifest lists.
         let current = self.current();
@@ -677,18 +722,28 @@ pub struct HookReply {
     pub errors: Vec<String>,
 }
 
-async fn handle_hook<S: Store>(publisher: &Publisher<S>, request: &HookRequest) -> HookReply {
+async fn handle_hook<S: Store>(
+    publishing: &Publishing<S>,
+    request: &HookRequest,
+    built: &BuiltFn,
+) -> HookReply {
     let mut reply = HookReply::default();
     for raw in &request.out_paths {
         let result = match request.op {
             HookOp::Publish => match raw.parse::<StorePath>() {
-                Ok(path) => publisher
-                    .publish(&path, request.force)
-                    .await
-                    .map(|n| reply.published += n),
+                Ok(path) => {
+                    // From the build hook: this machine has just built it.
+                    if !request.force {
+                        built(&path);
+                    }
+                    publishing
+                        .publish(&path, request.force)
+                        .await
+                        .map(|n| reply.published += n)
+                }
                 Err(e) => Err(e.into()),
             },
-            HookOp::Unpublish => publisher
+            HookOp::Unpublish => publishing
                 .unpublish(raw)
                 .await
                 .map(|n| reply.unpublished += n),
@@ -703,22 +758,27 @@ async fn handle_hook<S: Store>(publisher: &Publisher<S>, request: &HookRequest) 
             reply.errors.push(format!("{raw}: {e:#}"));
         }
     }
-    reply.roots = publisher.roots();
-    reply.entries = publisher.manifest().entries.len();
+    reply.roots = publishing.roots();
+    reply.entries = publishing.manifest().entries.len();
     reply
 }
+
+/// Told of every path this machine builds, whatever its name.
+pub type BuiltFn = Arc<dyn Fn(&StorePath) + Send + Sync>;
 
 /// Serve the hook socket until the task is cancelled.
 pub async fn serve_hook_socket<S: Store>(
     listener: UnixListener,
-    publisher: Arc<Publisher<S>>,
+    publishing: Arc<Publishing<S>>,
     activity: crate::activity::Activity,
+    built: BuiltFn,
 ) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let publisher = publisher.clone();
+        let publishing = publishing.clone();
+        let built = built.clone();
         // A build finishing is activity: stay up until it is handled.
         let guard = activity.guard();
         tokio::spawn(async move {
@@ -734,7 +794,7 @@ pub async fn serve_hook_socket<S: Store>(
                 debug!("ignored a malformed request on the hook socket");
                 return;
             };
-            let reply = handle_hook(&publisher, &request).await;
+            let reply = handle_hook(&publishing, &request, &built).await;
             if let Ok(mut text) = serde_json::to_string(&reply) {
                 text.push('\n');
                 // The post-build hook does not wait for the reply.
@@ -801,7 +861,7 @@ mod tests {
     fn setup(
         tag: &str,
         keep: Option<usize>,
-    ) -> (Arc<MemoryStore>, Publisher<MemoryStore>, PathBuf) {
+    ) -> (Arc<MemoryStore>, Publishing<MemoryStore>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("cpx-pub-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -814,10 +874,10 @@ mod tests {
         store.insert(info(MYTOOL, &[]), b"mytool".to_vec());
         // LIB has no upstream signature, but the upstream cache has it.
         store.mark_upstream(LIB.parse().unwrap());
-        let publisher = Publisher::load(
+        let publishing = Publishing::load(
             store.clone(),
             Arc::new(SecretIdentity::from_master([1; 32])),
-            PublisherSettings {
+            PublishSettings {
                 patterns: vec!["myapp".into(), "mytool".into()],
                 upstream_keys: vec!["cache.nixos.org-1".into()],
                 upstream_caches: vec!["https://cache.example".into()],
@@ -827,10 +887,10 @@ mod tests {
             },
         )
         .unwrap();
-        (store, publisher, dir)
+        (store, publishing, dir)
     }
 
-    fn names(p: &Publisher<MemoryStore>) -> Vec<String> {
+    fn names(p: &Publishing<MemoryStore>) -> Vec<String> {
         let mut names: Vec<String> = p
             .manifest()
             .entries
@@ -850,7 +910,7 @@ mod tests {
         let v1 = p.manifest().version;
         assert!(v1 >= unix_now() - 5, "versions track wall-clock time");
 
-        let latest = |p: &Publisher<MemoryStore>| -> Vec<String> {
+        let latest = |p: &Publishing<MemoryStore>| -> Vec<String> {
             let mut names: Vec<String> = p
                 .manifest()
                 .entries
@@ -885,7 +945,7 @@ mod tests {
         // State survives a reload, and the version does not go back.
         p.publish(&MYTOOL.parse().unwrap(), false).await.unwrap();
         let version = p.manifest().version;
-        let reloaded = Publisher::load(
+        let reloaded = Publishing::load(
             Arc::new(MemoryStore::new()),
             Arc::new(SecretIdentity::from_master([1; 32])),
             p.settings.clone(),
@@ -899,7 +959,7 @@ mod tests {
         // with a version that still only goes up.
         let bytes = std::fs::read(dir.join("manifest.bin")).unwrap();
         std::fs::write(dir.join("manifest.bin"), &bytes[..bytes.len() - 1]).unwrap();
-        let upgraded = Publisher::load(
+        let upgraded = Publishing::load(
             store,
             Arc::new(SecretIdentity::from_master([1; 32])),
             p.settings.clone(),
@@ -935,7 +995,7 @@ mod tests {
         // With dependencies switched on, the whole non-upstream closure is.
         let mut settings = p.settings.clone();
         settings.publish_dependencies = true;
-        let all = Publisher::load(
+        let all = Publishing::load(
             store,
             Arc::new(SecretIdentity::from_master([1; 32])),
             settings,
@@ -950,6 +1010,34 @@ mod tests {
         assert_eq!(
             names(&all),
             ["crate-serde-1.0.tar.gz", "myapp-1.0.0", "myapp-deps-1"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_list_is_rebuilt_from_the_pins() {
+        let (_store, p, dir) = setup("damaged", None);
+        p.publish(&V1.parse().unwrap(), false).await.unwrap();
+        // The real store keeps a link per published build; the test store
+        // does not, so one is put there by hand.
+        let pins = dir.join("gcroots");
+        std::fs::create_dir_all(&pins).unwrap();
+        let v1: StorePath = V1.parse().unwrap();
+        std::os::unix::fs::symlink(V1, pins.join(v1.basename())).unwrap();
+        std::fs::write(pins.join("not-a-store-path"), b"x").unwrap();
+        std::fs::write(dir.join("roots.json"), b"\x00\xffnot json").unwrap();
+
+        let reloaded = Publishing::load(
+            Arc::new(MemoryStore::new()),
+            Arc::new(SecretIdentity::from_master([1; 32])),
+            p.settings.clone(),
+        )
+        .expect("a damaged list must not stop the daemon");
+        let roots: Vec<String> = reloaded.roots().into_iter().map(|r| r.path).collect();
+        assert_eq!(roots, [V1.to_owned()]);
+        assert!(
+            dir.join("roots.json.damaged").exists(),
+            "the bad file is kept"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

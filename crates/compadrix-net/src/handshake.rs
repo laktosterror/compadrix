@@ -1,6 +1,6 @@
 //! Mutual hybrid authentication on the first stream of a connection.
 //!
-//! iroh has already authenticated the peer's Ed25519 key in TLS. Here each
+//! iroh has already authenticated the member's Ed25519 key in TLS. Here each
 //! side additionally proves possession of its ML-DSA-87 key (and Ed25519 key
 //! again) by signing keying material exported from this exact TLS session,
 //! so the proof cannot be replayed on another connection.
@@ -8,7 +8,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use compadrix_core::{
-    NodeIdentity,
+    Identity,
     wire::{
         DOMAIN_HELLO_ACCEPT, DOMAIN_HELLO_DIAL, EXPORTER_LABEL, Hello, MAX_HELLO_FRAME,
         PROTOCOL_VERSION,
@@ -21,10 +21,10 @@ use crate::{NetError, frame};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// An authenticated peer.
+/// An authenticated member.
 #[derive(Debug, Clone)]
 pub(crate) struct Authenticated {
-    pub identity: NodeIdentity,
+    pub identity: Identity,
     /// The compadrix version the other side says it runs.
     pub software: Option<String>,
     /// What it calls itself.
@@ -118,13 +118,13 @@ fn hello(secret: &SecretIdentity, domain: &str, ekm: &[u8; 32], protocol: u16) -
 
 fn check(
     conn: &Connection,
-    trusted: &HashMap<NodeIdentity, String>,
+    trusted: &HashMap<Identity, String>,
     said: &Said,
     domain: &str,
     ekm: &[u8; 32],
 ) -> Result<Authenticated, NetError> {
     let hello = &said.hello;
-    let identity = NodeIdentity {
+    let identity = Identity {
         ed25519: *conn.remote_id().as_bytes(),
         pq_hash: pq_fingerprint(&hello.mldsa87_public),
     };
@@ -159,7 +159,7 @@ fn check(
 }
 
 /// Whether any trusted identity uses this Ed25519 key. Cheap pre-filter.
-pub(crate) fn ed25519_trusted(conn: &Connection, trusted: &HashMap<NodeIdentity, String>) -> bool {
+pub(crate) fn ed25519_trusted(conn: &Connection, trusted: &HashMap<Identity, String>) -> bool {
     let remote = *conn.remote_id().as_bytes();
     trusted.keys().any(|id| id.ed25519 == remote)
 }
@@ -167,7 +167,7 @@ pub(crate) fn ed25519_trusted(conn: &Connection, trusted: &HashMap<NodeIdentity,
 pub(crate) async fn dial(
     conn: &Connection,
     secret: &SecretIdentity,
-    trusted: &HashMap<NodeIdentity, String>,
+    trusted: &HashMap<Identity, String>,
     protocol: u16,
     name: Option<&str>,
 ) -> Result<Authenticated, NetError> {
@@ -201,7 +201,7 @@ pub(crate) async fn dial(
 pub(crate) async fn accept(
     conn: &Connection,
     secret: &SecretIdentity,
-    trusted: &HashMap<NodeIdentity, String>,
+    trusted: &HashMap<Identity, String>,
     protocol: u16,
     name: Option<&str>,
     // Whether to look at the hello of a machine that is not a member, to
@@ -219,12 +219,13 @@ pub(crate) async fn accept(
             .map_err(|e| NetError::Stream(e.to_string()))?;
         let theirs = read_hello(&mut recv).await?;
         // Verify before revealing anything signed by us.
-        let peer = check(conn, trusted, &theirs, DOMAIN_HELLO_DIAL, &ekm).map_err(|e| match e {
-            // A member's transport key with other signing keys is not a
-            // newcomer.
-            NetError::Unknown { .. } if ed25519_trusted(conn, trusted) => NetError::Untrusted,
-            other => other,
-        })?;
+        let member =
+            check(conn, trusted, &theirs, DOMAIN_HELLO_DIAL, &ekm).map_err(|e| match e {
+                // A member's transport key with other signing keys is not a
+                // newcomer.
+                NetError::Unknown { .. } if ed25519_trusted(conn, trusted) => NetError::Untrusted,
+                other => other,
+            })?;
         // A trusted member on another protocol version still gets our
         // hello, so both sides can say which version the other runs.
         write_hello(
@@ -234,11 +235,11 @@ pub(crate) async fn accept(
         )
         .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
-        if peer.protocol != protocol {
+        if member.protocol != protocol {
             // Let it read the hello before the connection goes away.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed()).await;
         }
-        peer.compatible(protocol)
+        member.compatible(protocol)
     };
     tokio::time::timeout(TIMEOUT, run)
         .await
@@ -269,7 +270,7 @@ pub(crate) async fn lighthouse_prove(
         )
         .await?;
         send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
-        // Keep the connection until the node has read the proof and hung up.
+        // Keep the connection until the member has read the proof and hung up.
         conn.closed().await;
         Ok(())
     };
@@ -278,11 +279,11 @@ pub(crate) async fn lighthouse_prove(
         .map_err(|_| NetError::Timeout("lighthouse proof"))?
 }
 
-/// Node side: check that the lighthouse holds the pinned hybrid identity.
+/// Transport side: check that the lighthouse holds the pinned hybrid identity.
 /// Returns the version it says it runs, if it said.
 pub(crate) async fn lighthouse_verify(
     conn: &Connection,
-    pinned: &NodeIdentity,
+    pinned: &Identity,
 ) -> Result<Option<String>, NetError> {
     let ekm = exported(conn)?;
     let run = async {
@@ -292,7 +293,7 @@ pub(crate) async fn lighthouse_verify(
             .map_err(|e| NetError::Stream(e.to_string()))?;
         let said = read_hello(&mut recv).await?;
         let (theirs, software) = (said.hello, said.software);
-        let identity = NodeIdentity {
+        let identity = Identity {
             ed25519: *conn.remote_id().as_bytes(),
             pq_hash: pq_fingerprint(&theirs.mldsa87_public),
         };

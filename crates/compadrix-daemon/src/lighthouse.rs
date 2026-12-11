@@ -1,11 +1,11 @@
-//! The lighthouse: an iroh relay that helps nodes find each other, punch
+//! The lighthouse: an iroh relay that helps members find each other, punch
 //! through NAT, and (as a fallback) forwards their end-to-end encrypted
-//! packets. It has no node configuration and never sees plaintext.
+//! packets. It has no member configuration and never sees plaintext.
 //!
 //! Layout: the relay listens on loopback only. Public sockets belong to the
 //! metering proxy ([`crate::meter`]), which enforces per-source limits.
 //! A small endpoint registered with the relay proves the lighthouse's own
-//! hybrid identity to nodes that pin it.
+//! hybrid identity to members that pin it.
 
 use std::{
     collections::HashMap,
@@ -16,9 +16,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use compadrix_core::NodeIdentity;
+use compadrix_core::Identity;
 use compadrix_crypto::SecretIdentity;
-use compadrix_net::{Node, NodeConfig, RelaySpec, Role};
+use compadrix_net::{RelaySpec, Role, Transport, TransportConfig};
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRateLimit, ClientRequest, QuicConfig, RelayConfig,
     Server, ServerConfig, TlsConfig,
@@ -49,7 +49,7 @@ fn tls_server_config(tls: &LighthouseTls) -> Result<rustls::ServerConfig> {
         .context("invalid certificate or key")
 }
 
-/// Admits every client, or only those presenting the shared token.
+/// Admits every member, or only those presenting the shared token.
 #[derive(Debug)]
 struct TokenGate(Option<String>);
 
@@ -79,9 +79,9 @@ impl AccessControl for TokenGate {
 #[derive(Debug)]
 pub struct Lighthouse {
     server: Server,
-    node: Node,
+    transport: Transport,
     tasks: JoinSet<()>,
-    identity: NodeIdentity,
+    identity: Identity,
     http_addr: SocketAddr,
     https_addr: Option<SocketAddr>,
     meter: Arc<Meter>,
@@ -111,14 +111,14 @@ impl Lighthouse {
             http: self.http_addr,
             https: self.https_addr,
             quic: self.server.quic_addr(),
-            identity_service_ready: self.node.online(),
+            identity_service_ready: self.transport.online(),
             open_connections: self.meter.open_connections(),
         }
     }
 
-    /// The identity nodes can pin (`lighthouses.<name>.key`).
+    /// The identity members can pin (`lighthouses.<name>.key`).
     #[must_use]
-    pub const fn identity(&self) -> NodeIdentity {
+    pub const fn identity(&self) -> Identity {
         self.identity
     }
 
@@ -136,7 +136,7 @@ impl Lighthouse {
 
     pub async fn shutdown(mut self) -> Result<()> {
         self.tasks.shutdown().await;
-        self.node.close().await;
+        self.transport.close().await;
         self.server.shutdown().await.context("stopping relay")
     }
 }
@@ -215,7 +215,7 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
     }
 
     // The identity endpoint, registered with our own relay over loopback.
-    let node = Node::bind(NodeConfig {
+    let transport = Transport::bind(TransportConfig {
         secret: secret.clone(),
         trusted: HashMap::new(),
         role: Role::Lighthouse,
@@ -230,11 +230,11 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
     })
     .await
     .context("starting lighthouse identity endpoint")?;
-    let proving = node.clone();
+    let proving = transport.clone();
     tasks.spawn(async move { proving.serve_lighthouse_identity().await });
     // Members that pin this lighthouse can only verify it once this endpoint
     // has registered with the relay; say clearly whether that happened.
-    let registering = node.clone();
+    let registering = transport.clone();
     tasks.spawn(async move {
         if registering
             .wait_online(std::time::Duration::from_secs(20))
@@ -258,7 +258,7 @@ pub async fn spawn(config: &LighthouseConfig, state_dir: &Path) -> Result<Lighth
     );
     Ok(Lighthouse {
         server,
-        node,
+        transport,
         tasks,
         identity: secret.identity(),
         http_addr,

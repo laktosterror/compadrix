@@ -7,6 +7,6 @@ pub mod nix32;
 pub mod store_path;
 pub mod wire;
 
-pub use identity::NodeIdentity;
+pub use identity::Identity;
 pub use manifest::{Manifest, ManifestEntry};
 pub use store_path::{StoreHash, StorePath};

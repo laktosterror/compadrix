@@ -37,6 +37,11 @@ Do not guess these. Get an answer for each before you start.
 - For a build made on one machine to be usable on another, both must evaluate
   the package to the **same store path**: same source revision, same nixpkgs,
   same architecture. Hosts that share one `flake.lock` get this for free.
+  Hosts with their own lock files should not make the shared packages
+  follow their nixpkgs (`inputs.<package>.inputs.nixpkgs.follows`): drop
+  that line, so each package is built with the nixpkgs pinned in its own
+  repository and comes out the same everywhere. See "Getting the same build
+  on every machine" in the README.
 
 ## Rules
 
@@ -242,11 +247,11 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | Lighthouse identity is not `verified` | `compadrix status` says why after the identity state, and the journal logs the same text once when the check first fails and again whenever the reason changes. On the lighthouse, the journal says `identity service ready` once members can verify it. |
 | Lighthouse shows `relay  connected` but `identity  no answer` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
 | Lighthouse is behind a reverse proxy and unreachable | Members offer one key exchange only, the standard post-quantum hybrid X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
-| Nix builds instead of fetching | The two machines want different store paths (compare `outPath`), the name is missing from `publish` or `accept`, or the publisher has not built it yet. |
-| It still builds after the publisher has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
+| Nix builds instead of fetching | The two machines want different store paths (compare `outPath`; the journal then says `built here although a member has a build with the same name and version`), the name is missing from `publish` or `accept`, or the builder has not built it yet. |
+| It still builds after the builder has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
 | The journal says `could not publish … cannot open connection to remote store` | The Nix daemon turned the `compadrix` user away. The module adds it to `extra-allowed-users`; check that nothing overrides that on a host with a restricted `allowed-users`. |
 | `compadrix published` does not list a build | The path was substituted, not built, on that machine; or its name does not match `publish`. `compadrix publish <path>` shares it explicitly. |
-| A build is not copied to another member unasked | That member was not running or not reachable when the build was published, is on battery (`replicate = "on-ac"`), or does not list the package under `accept` for the builder. It still fetches on demand. |
+| A build is not copied to another member unasked | That member was not running or not reachable when the build was published, has `replicate` off (the default) or is on battery with `on-ac`, or does not list the package under `accept` for the builder. It still fetches on demand. |
 | A laptop does not share | On battery a member exits when idle and only shares while awake. It returns on mains power or when Nix next needs it. |
 
 For more detail in the journal, set

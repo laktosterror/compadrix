@@ -5,14 +5,14 @@
 mod frame;
 mod handshake;
 mod lan;
-mod node;
 mod pin;
 mod rpc;
+mod transport;
 mod unknown;
 
 use std::{pin::Pin, sync::Arc};
 
-use compadrix_core::NodeIdentity;
+use compadrix_core::Identity;
 use compadrix_core::{
     Manifest,
     wire::{Announcement, DOMAIN_MANIFEST},
@@ -21,10 +21,11 @@ use compadrix_core::{
 use rustls::crypto::CryptoProvider;
 use tokio::io::AsyncRead;
 
-pub use node::{
-    Node, NodeConfig, PathInfo, PeerConn, Reach, RelayEvent, RelaySpec, RelayState, Role,
-};
 pub use rpc::Handler;
+pub use transport::{
+    MemberConn, PathInfo, Reach, RelayEvent, RelaySpec, RelayState, Role, Transport,
+    TransportConfig,
+};
 pub use unknown::Unknown;
 
 /// A stream of NAR bytes.
@@ -37,12 +38,18 @@ pub enum NetError {
     Bind(String),
     #[error("failed to connect: {0}")]
     Connect(String),
-    #[error("peer is not in the trusted node set")]
+    #[error("not one of the configured members")]
     Untrusted,
+    /// A member that hung up on this machine's hello.
+    #[error(
+        "it turned this machine away: it does not list this machine as a member, \
+         or it runs an older compadrix that cannot work with this one"
+    )]
+    Refused,
     /// A machine that proved who it is, but is not a member.
     #[error("not a member")]
     Unknown {
-        identity: NodeIdentity,
+        identity: Identity,
         name: Option<String>,
         software: Option<String>,
     },
@@ -80,12 +87,12 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-/// Check an announcement's hybrid signature against the publisher identity
+/// Check an announcement's hybrid signature against the builder identity
 /// it names, and decode the manifest. The caller decides whether that
-/// publisher is one it accepts builds from.
+/// builder is one it accepts builds from.
 pub fn verify_announcement(announcement: &Announcement) -> Result<Manifest, NetError> {
     compadrix_crypto::verify(
-        &announcement.publisher,
+        &announcement.builder,
         &announcement.mldsa87_public,
         DOMAIN_MANIFEST,
         &announcement.manifest.bytes,
@@ -97,7 +104,7 @@ pub fn verify_announcement(announcement: &Announcement) -> Result<Manifest, NetE
 
 /// What a member said it runs when it said hello.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerVersion {
+pub struct MemberVersion {
     /// Its compadrix version, if it said (1.8 and later do).
     pub software: Option<String>,
     /// What it calls itself, if it said (1.9 and later do).
@@ -106,7 +113,7 @@ pub struct PeerVersion {
     pub protocol: u16,
 }
 
-impl PeerVersion {
+impl MemberVersion {
     /// Whether it speaks the same protocol as this build.
     #[must_use]
     pub const fn compatible(&self) -> bool {

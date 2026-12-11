@@ -1,5 +1,5 @@
-//! Nodes that know nothing about each other's addresses meet through a
-//! lighthouse that has no node configuration.
+//! Members that know nothing about each other's addresses meet through a
+//! lighthouse that has no member configuration.
 
 use std::{
     collections::HashMap,
@@ -10,20 +10,21 @@ use std::{
 };
 
 use compadrix_core::{
-    Manifest, NodeIdentity, StoreHash,
+    Identity, Manifest, StoreHash,
     wire::{Announcement, DOMAIN_MANIFEST, SignedManifest},
 };
 use compadrix_crypto::SecretIdentity;
 use compadrix_daemon::{
     config::{LighthouseConfig, LighthouseTls},
     lighthouse::{self, Lighthouse},
-    peers::{LighthouseSpec, PeerSettings, PeerSpec, Peers},
+    members::{LighthouseSpec, MemberSettings, MemberSpec, Members},
 };
 use compadrix_net::{
-    Handler, NarReader, NetError, Node, NodeConfig, PeerConn, RelaySpec, Role, verify_announcement,
+    Handler, MemberConn, NarReader, NetError, RelaySpec, Role, Transport, TransportConfig,
+    verify_announcement,
 };
 
-async fn version_of(conn: &PeerConn) -> u64 {
+async fn version_of(conn: &MemberConn) -> u64 {
     let announcements = conn.announcements().await.unwrap();
     verify_announcement(&announcements[0]).unwrap().version
 }
@@ -43,9 +44,9 @@ impl Drop for TempDir {
     }
 }
 
-struct EmptyPublisher(Arc<SecretIdentity>);
+struct EmptyBuilder(Arc<SecretIdentity>);
 
-impl Handler for EmptyPublisher {
+impl Handler for EmptyBuilder {
     async fn announcements(&self) -> Vec<Announcement> {
         let bytes = Manifest {
             version: 9,
@@ -54,17 +55,17 @@ impl Handler for EmptyPublisher {
         .encode();
         let signature = self.0.sign(DOMAIN_MANIFEST, &bytes);
         vec![Announcement {
-            publisher: self.0.identity(),
+            builder: self.0.identity(),
             mldsa87_public: self.0.mldsa87_public().to_vec(),
             manifest: SignedManifest { bytes, signature },
             have: vec![],
         }]
     }
-    async fn nar(&self, _hash: StoreHash, _from: NodeIdentity) -> Option<(u64, NarReader)> {
+    async fn nar(&self, _hash: StoreHash, _from: Identity) -> Option<(u64, NarReader)> {
         Some((0, Box::pin(Cursor::new(Vec::new()))))
     }
 
-    async fn notified(&self, _from: NodeIdentity) {}
+    async fn notified(&self, _from: Identity) {}
 }
 
 fn plain_config() -> LighthouseConfig {
@@ -78,16 +79,16 @@ fn plain_config() -> LighthouseConfig {
     }
 }
 
-async fn node(
+async fn transport(
     me: &Arc<SecretIdentity>,
     other: &Arc<SecretIdentity>,
     role: Role,
     relay: RelaySpec,
     extra_roots: Vec<Vec<u8>>,
-) -> Node {
-    Node::bind(NodeConfig {
+) -> Transport {
+    Transport::bind(TransportConfig {
         secret: me.clone(),
-        trusted: HashMap::from([(other.identity(), "peer".to_owned())]),
+        trusted: HashMap::from([(other.identity(), "member".to_owned())]),
         role,
         bind: Some("127.0.0.1:0".parse().unwrap()),
         relays: vec![relay],
@@ -99,18 +100,18 @@ async fn node(
     .unwrap()
 }
 
-fn serve(publisher: &Node, secret: &Arc<SecretIdentity>) {
-    let serving = publisher.clone();
-    let handler = Arc::new(EmptyPublisher(secret.clone()));
+fn serve(builder: &Transport, secret: &Arc<SecretIdentity>) {
+    let serving = builder.clone();
+    let handler = Arc::new(EmptyBuilder(secret.clone()));
     tokio::spawn(async move { serving.serve(handler).await });
 }
 
 /// Dial with no address information: the lighthouse is the only way.
 /// Registration with the relay takes a moment, so retry briefly.
-async fn dial_via_relay(client: &Node, peer: &NodeIdentity) -> Result<PeerConn, NetError> {
+async fn dial_via_relay(laptop: &Transport, member: &Identity) -> Result<MemberConn, NetError> {
     let mut last = NetError::Timeout("never tried");
     for _ in 0..10 {
-        match client.connect(peer, &[], true).await {
+        match laptop.connect(member, &[], true).await {
             Ok(conn) => return Ok(conn),
             Err(e) => {
                 last = e;
@@ -121,10 +122,10 @@ async fn dial_via_relay(client: &Node, peer: &NodeIdentity) -> Result<PeerConn, 
     Err(last)
 }
 
-async fn retry_verify(client: &Node, url: &str, key: &NodeIdentity) -> Result<(), NetError> {
+async fn retry_verify(laptop: &Transport, url: &str, key: &Identity) -> Result<(), NetError> {
     let mut last = NetError::Timeout("never tried");
     for _ in 0..10 {
-        match client.verify_lighthouse(url, key).await {
+        match laptop.verify_lighthouse(url, key).await {
             Ok(version) => {
                 // The lighthouse says which version it runs.
                 assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -152,49 +153,49 @@ async fn nodes_meet_and_verify_pinned_lighthouse() {
     let dir = TempDir::new("plain");
     let lh: Lighthouse = lighthouse::spawn(&plain_config(), &dir.0).await.unwrap();
     let url = format!("http://{}", lh.http_addr());
-    let (pub_secret, cli_secret) = secrets();
+    let (builder_secret, laptop_secret) = secrets();
 
-    let publisher = node(
-        &pub_secret,
-        &cli_secret,
-        Role::Peer,
+    let builder = transport(
+        &builder_secret,
+        &laptop_secret,
+        Role::Member,
         RelaySpec::new(&url),
         vec![],
     )
     .await;
-    serve(&publisher, &pub_secret);
-    let client = node(
-        &cli_secret,
-        &pub_secret,
-        Role::Client,
+    serve(&builder, &builder_secret);
+    let laptop = transport(
+        &laptop_secret,
+        &builder_secret,
+        Role::Outbound,
         RelaySpec::new(&url),
         vec![],
     )
     .await;
 
-    let conn = dial_via_relay(&client, &pub_secret.identity())
+    let conn = dial_via_relay(&laptop, &builder_secret.identity())
         .await
         .unwrap();
     assert_eq!(version_of(&conn).await, 9);
     conn.close();
 
     // The lighthouse proves the identity it printed…
-    retry_verify(&client, &url, &lh.identity()).await.unwrap();
+    retry_verify(&laptop, &url, &lh.identity()).await.unwrap();
     // …and cannot pass for a different pinned key, neither a wholly
     // different one nor one that only differs in the ML-DSA half.
     let other = SecretIdentity::from_master([99; 32]).identity();
-    assert!(client.verify_lighthouse(&url, &other).await.is_err());
-    let half = NodeIdentity {
+    assert!(laptop.verify_lighthouse(&url, &other).await.is_err());
+    let half = Identity {
         ed25519: lh.identity().ed25519,
         pq_hash: other.pq_hash,
     };
     assert!(matches!(
-        retry_verify(&client, &url, &half).await,
+        retry_verify(&laptop, &url, &half).await,
         Err(NetError::Untrusted)
     ));
 
-    client.close().await;
-    publisher.close().await;
+    laptop.close().await;
+    builder.close().await;
     lh.shutdown().await.unwrap();
 }
 
@@ -209,48 +210,55 @@ async fn token_is_required_when_configured() {
     };
     let lh = lighthouse::spawn(&config, &dir.0).await.unwrap();
     let url = format!("http://{}", lh.http_addr());
-    let (pub_secret, cli_secret) = secrets();
+    let (builder_secret, laptop_secret) = secrets();
     let with_token = RelaySpec {
         url: url.clone(),
         token: Some("s3cret-token".into()),
     };
 
-    let publisher = node(
-        &pub_secret,
-        &cli_secret,
-        Role::Peer,
+    let builder = transport(
+        &builder_secret,
+        &laptop_secret,
+        Role::Member,
         with_token.clone(),
         vec![],
     )
     .await;
-    serve(&publisher, &pub_secret);
+    serve(&builder, &builder_secret);
 
-    // Without the token the relay turns the client away: no route.
-    let stranger = node(
-        &cli_secret,
-        &pub_secret,
-        Role::Client,
+    // Without the token the relay turns the laptop away: no route.
+    let stranger = transport(
+        &laptop_secret,
+        &builder_secret,
+        Role::Outbound,
         RelaySpec::new(&url),
         vec![],
     )
     .await;
     assert!(
         stranger
-            .connect(&pub_secret.identity(), &[], true)
+            .connect(&builder_secret.identity(), &[], true)
             .await
             .is_err()
     );
     stranger.close().await;
 
-    let client = node(&cli_secret, &pub_secret, Role::Client, with_token, vec![]).await;
-    let conn = dial_via_relay(&client, &pub_secret.identity())
+    let laptop = transport(
+        &laptop_secret,
+        &builder_secret,
+        Role::Outbound,
+        with_token,
+        vec![],
+    )
+    .await;
+    let conn = dial_via_relay(&laptop, &builder_secret.identity())
         .await
         .unwrap();
     assert_eq!(version_of(&conn).await, 9);
 
     conn.close();
-    client.close().await;
-    publisher.close().await;
+    laptop.close().await;
+    builder.close().await;
     lh.shutdown().await.unwrap();
 }
 
@@ -277,70 +285,70 @@ async fn tls_lighthouse_with_hybrid_key_exchange() {
         ..plain_config()
     };
     let lh = lighthouse::spawn(&config, &dir.0).await.unwrap();
-    // HTTPS through the metering proxy. Nodes offer only hybrid post-quantum
+    // HTTPS through the metering proxy. Members offer only hybrid post-quantum
     // group (see kx.rs).
     let url = format!("https://{}", lh.https_addr().unwrap());
-    let (pub_secret, cli_secret) = secrets();
+    let (builder_secret, laptop_secret) = secrets();
 
-    let publisher = node(
-        &pub_secret,
-        &cli_secret,
-        Role::Peer,
+    let builder = transport(
+        &builder_secret,
+        &laptop_secret,
+        Role::Member,
         RelaySpec::new(&url),
         vec![root.clone()],
     )
     .await;
-    serve(&publisher, &pub_secret);
-    let client = node(
-        &cli_secret,
-        &pub_secret,
-        Role::Client,
+    serve(&builder, &builder_secret);
+    let laptop = transport(
+        &laptop_secret,
+        &builder_secret,
+        Role::Outbound,
         RelaySpec::new(&url),
         vec![root],
     )
     .await;
 
-    let conn = dial_via_relay(&client, &pub_secret.identity())
+    let conn = dial_via_relay(&laptop, &builder_secret.identity())
         .await
         .unwrap();
     assert_eq!(version_of(&conn).await, 9);
-    retry_verify(&client, &url, &lh.identity()).await.unwrap();
+    retry_verify(&laptop, &url, &lh.identity()).await.unwrap();
     conn.close();
-    client.close().await;
+    laptop.close().await;
 
     // Without the CA the certificate is not trusted, so there is no route.
-    let untrusting = node(
-        &cli_secret,
-        &pub_secret,
-        Role::Client,
+    let untrusting = transport(
+        &laptop_secret,
+        &builder_secret,
+        Role::Outbound,
         RelaySpec::new(&url),
         vec![],
     )
     .await;
     assert!(
         untrusting
-            .connect(&pub_secret.identity(), &[], true)
+            .connect(&builder_secret.identity(), &[], true)
             .await
             .is_err()
     );
     untrusting.close().await;
 
-    publisher.close().await;
+    builder.close().await;
     lh.shutdown().await.unwrap();
 }
 
-async fn peers_for(
-    client: Node,
-    publisher: &Arc<SecretIdentity>,
+async fn members_for(
+    laptop: Transport,
+    builder: &Arc<SecretIdentity>,
     url: &str,
-    key: Option<NodeIdentity>,
-) -> Peers {
-    Peers::new(
-        client,
-        vec![PeerSpec {
+    key: Option<Identity>,
+) -> Members {
+    Members::new(
+        laptop,
+        vec![MemberSpec {
             accept: vec!["*".into()],
             name: "pub".into(),
-            identity: publisher.identity(),
+            identity: builder.identity(),
             addrs: vec![],
         }],
         vec![LighthouseSpec {
@@ -348,23 +356,23 @@ async fn peers_for(
             url: url.to_owned(),
             key,
         }],
-        PeerSettings::default(),
+        MemberSettings::default(),
     )
 }
 
-async fn connected(peers: &Peers) -> (bool, String) {
-    // The first refresh may race the publisher's relay registration.
+async fn connected(members: &Members) -> (bool, String) {
+    // The first refresh may race the builder's relay registration.
     for _ in 0..3 {
-        let status = peers.status().await;
-        let (publishers, lighthouses) = (status.members, status.lighthouses);
-        if publishers[0].connected {
+        let status = members.status().await;
+        let (builders, lighthouses) = (status.members, status.lighthouses);
+        if builders[0].connected {
             return (true, lighthouses[0].identity.to_owned());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let status = peers.status().await;
-    let (publishers, lighthouses) = (status.members, status.lighthouses);
-    (publishers[0].connected, lighthouses[0].identity.to_owned())
+    let status = members.status().await;
+    let (builders, lighthouses) = (status.members, status.lighthouses);
+    (builders[0].connected, lighthouses[0].identity.to_owned())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -372,51 +380,51 @@ async fn pinned_lighthouse_policy() {
     let dir = TempDir::new("policy");
     let lh = lighthouse::spawn(&plain_config(), &dir.0).await.unwrap();
     let url = format!("http://{}", lh.http_addr());
-    let (pub_secret, cli_secret) = secrets();
-    let publisher = node(
-        &pub_secret,
-        &cli_secret,
-        Role::Peer,
+    let (builder_secret, laptop_secret) = secrets();
+    let builder = transport(
+        &builder_secret,
+        &laptop_secret,
+        Role::Member,
         RelaySpec::new(&url),
         vec![],
     )
     .await;
-    serve(&publisher, &pub_secret);
+    serve(&builder, &builder_secret);
     let fresh = || {
-        node(
-            &cli_secret,
-            &pub_secret,
-            Role::Client,
+        transport(
+            &laptop_secret,
+            &builder_secret,
+            Role::Outbound,
             RelaySpec::new(&url),
             vec![],
         )
     };
-    // Let the publisher register with the relay.
+    // Let the builder register with the relay.
     let probe = fresh().await;
-    dial_via_relay(&probe, &pub_secret.identity())
+    dial_via_relay(&probe, &builder_secret.identity())
         .await
         .unwrap()
         .close();
     probe.close().await;
 
     // Correct pin: verified, then used.
-    let peers = peers_for(fresh().await, &pub_secret, &url, Some(lh.identity())).await;
-    assert_eq!(connected(&peers).await, (true, "verified".to_owned()));
-    peers.close().await;
+    let members = members_for(fresh().await, &builder_secret, &url, Some(lh.identity())).await;
+    assert_eq!(connected(&members).await, (true, "verified".to_owned()));
+    members.close().await;
 
     // Wrong pin: the lighthouse is rejected and never dialed through.
     let wrong = SecretIdentity::from_master([77; 32]).identity();
-    let peers = peers_for(fresh().await, &pub_secret, &url, Some(wrong)).await;
-    let status = peers.status().await;
-    let (publishers, lighthouses) = (status.members, status.lighthouses);
-    assert!(!publishers[0].connected);
+    let members = members_for(fresh().await, &builder_secret, &url, Some(wrong)).await;
+    let status = members.status().await;
+    let (builders, lighthouses) = (status.members, status.lighthouses);
+    assert!(!builders[0].connected);
     assert!(
         matches!(lighthouses[0].identity, "mismatch" | "no answer"),
         "{}",
         lighthouses[0].identity
     );
-    peers.close().await;
+    members.close().await;
 
-    publisher.close().await;
+    builder.close().await;
     lh.shutdown().await.unwrap();
 }

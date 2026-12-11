@@ -1,10 +1,10 @@
-//! The publisher manifest: the exact set of store paths a node shares.
+//! The builder manifest: the exact set of store paths a member shares.
 
 use serde::{Deserialize, Serialize};
 
 use crate::store_path::{StoreHash, StorePath};
 
-/// Upper bound on entries accepted from a peer.
+/// Upper bound on entries accepted from a member.
 pub const MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,14 +16,14 @@ pub struct ManifestEntry {
     pub references: Vec<StorePath>,
     /// Deriver as a full store path or basename, if known.
     pub deriver: Option<String>,
-    /// The newest build of its package on the publisher. Members copy
+    /// The newest build of its package on the builder. Members copy
     /// these unasked; everything else is fetched only when needed.
     pub latest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Monotonically increasing per publisher.
+    /// Monotonically increasing per builder.
     pub version: u64,
     pub entries: Vec<ManifestEntry>,
 }

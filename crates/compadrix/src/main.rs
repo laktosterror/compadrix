@@ -1,4 +1,4 @@
-//! compadrix — a peer-to-peer Nix binary cache for your own packages.
+//! compadrix — a member-to-member Nix binary cache for your own packages.
 
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use compadrix_crypto::SecretIdentity;
-use compadrix_daemon::{IDENTITY_FILE, config::Config, publisher::HookReply};
+use compadrix_daemon::{IDENTITY_FILE, config::Config, publishing::HookReply};
 use compadrix_store::NixCli;
 use tokio_util::sync::CancellationToken;
 
@@ -81,10 +81,13 @@ enum Command {
         #[arg(required = true)]
         targets: Vec<String>,
     },
-    /// List the builds this member publishes.
+    /// List the builds this member publishes. Any user may ask.
     Published {
-        /// The daemon's control socket. Found automatically when omitted.
-        #[arg(long, env = "COMPADRIX_HOOK_SOCKET")]
+        #[arg(long, default_value = "127.0.0.1:37515")]
+        addr: SocketAddr,
+        /// Ask over the daemon's control socket instead, as versions before
+        /// 1.9.2 did. Needs root.
+        #[arg(long, env = "COMPADRIX_HOOK_SOCKET", hide = true)]
         socket: Option<PathBuf>,
     },
     /// List machines that are not members but were noticed: ones that
@@ -135,8 +138,17 @@ fn send_hook(
     force: bool,
     wait: bool,
 ) -> Result<Option<String>> {
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("connecting to {}", socket.display()))?;
+    let mut stream = UnixStream::connect(socket).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            anyhow::anyhow!(
+                "this needs root: changing what is published goes through {}, which only root \
+                 may use. Run it with sudo.",
+                socket.display()
+            )
+        } else {
+            anyhow::Error::new(e).context(format!("connecting to {}", socket.display()))
+        }
+    })?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let request = serde_json::json!({ "op": op, "out_paths": paths, "force": force });
     stream.write_all(format!("{request}\n").as_bytes())?;
@@ -335,9 +347,9 @@ fn seen(addr: SocketAddr, json: bool) -> Result<()> {
 /// The relay's HTTP server is off entirely: it logs an error for every
 /// connection that is not a relay stream within 30 s, such as each idle
 /// keep-alive connection a reverse proxy pools after a plain request
-/// (`/ping`, scanners). Those are client-side events, not lighthouse faults.
+/// (`/ping`, scanners). Those are caused by whoever connects, not by the lighthouse.
 ///
-/// The relay's per-client actors log only errors: each member that goes
+/// The relay's handlers, one per connection, log only errors: each member that goes
 /// away without a clean close (a laptop sleeping, a member exiting when idle
 /// on battery, a network change) otherwise leaves a warning that reads like
 /// a fault, "actor errored Stream terminated".
@@ -488,16 +500,35 @@ fn run(cli: Cli) -> Result<()> {
             println!("removed {} published build(s)", reply.unpublished);
             Ok(())
         }
-        Command::Published { socket } => {
-            let reply = hook_reply(socket, "list", &[])?;
-            for root in &reply.roots {
-                say(&root.path);
+        Command::Published { addr, socket } => {
+            // Listing is harmless, so it goes over the local status port
+            // that every user can reach. Publishing and unpublishing stay
+            // on the control socket, which only root may use.
+            let listed = match &socket {
+                Some(_) => None,
+                None => fetch_status(addr, true).ok().and_then(|status| {
+                    let roots = status.get("publishing")?.get("roots")?.as_array()?;
+                    Some(
+                        roots
+                            .iter()
+                            .filter_map(|r| r.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>(),
+                    )
+                }),
+            };
+            let roots = match listed {
+                Some(roots) => roots,
+                // An older daemon, or the socket was asked for.
+                None => hook_reply(socket, "list", &[])?
+                    .roots
+                    .into_iter()
+                    .map(|root| root.path)
+                    .collect(),
+            };
+            for path in &roots {
+                say(path);
             }
-            eprintln!(
-                "{} build(s), {} store path(s) shared",
-                reply.roots.len(),
-                reply.entries
-            );
+            eprintln!("{} build(s) shared", roots.len());
             Ok(())
         }
         Command::Seen { addr, json } => seen(addr, json),

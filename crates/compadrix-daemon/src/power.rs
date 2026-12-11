@@ -1,4 +1,4 @@
-//! Power awareness: a node stays up and shares while on mains power, and
+//! Power awareness: a member stays up and shares while on mains power, and
 //! goes away when idle on battery.
 
 use std::path::Path;
@@ -11,9 +11,9 @@ use serde::Deserialize;
 #[serde(rename_all = "kebab-case")]
 pub enum Replicate {
     /// Never copy unasked; fetch only what the local Nix needs.
+    #[default]
     Off,
     /// Copy while on mains power.
-    #[default]
     OnAc,
     /// Always copy.
     Always,

@@ -10,12 +10,14 @@ use std::{
 };
 
 use compadrix_core::{
-    Manifest, NodeIdentity, StoreHash,
+    Identity, Manifest, StoreHash,
     wire::{Announcement, DOMAIN_MANIFEST, SignedManifest},
 };
 use compadrix_crypto::SecretIdentity;
 use compadrix_daemon::{config::LighthouseConfig, lighthouse};
-use compadrix_net::{Handler, NarReader, NetError, Node, NodeConfig, PeerConn, RelaySpec, Role};
+use compadrix_net::{
+    Handler, MemberConn, NarReader, NetError, RelaySpec, Role, Transport, TransportConfig,
+};
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -43,16 +45,16 @@ impl Handler for Empty {
         .encode();
         let signature = self.0.sign(DOMAIN_MANIFEST, &bytes);
         vec![Announcement {
-            publisher: self.0.identity(),
+            builder: self.0.identity(),
             mldsa87_public: self.0.mldsa87_public().to_vec(),
             manifest: SignedManifest { bytes, signature },
             have: vec![],
         }]
     }
-    async fn nar(&self, _hash: StoreHash, _from: NodeIdentity) -> Option<(u64, NarReader)> {
+    async fn nar(&self, _hash: StoreHash, _from: Identity) -> Option<(u64, NarReader)> {
         Some((0, Box::pin(Cursor::new(Vec::new()))))
     }
-    async fn notified(&self, _from: NodeIdentity) {}
+    async fn notified(&self, _from: Identity) {}
 }
 
 fn lighthouse_config() -> LighthouseConfig {
@@ -70,14 +72,14 @@ async fn member(
     me: &Arc<SecretIdentity>,
     others: &[&Arc<SecretIdentity>],
     relays: &[&str],
-) -> Node {
-    let node = Node::bind(NodeConfig {
+) -> Transport {
+    let transport = Transport::bind(TransportConfig {
         secret: me.clone(),
         trusted: others
             .iter()
-            .map(|o| (o.identity(), "peer".to_owned()))
+            .map(|o| (o.identity(), "member".to_owned()))
             .collect::<HashMap<_, _>>(),
-        role: Role::Peer,
+        role: Role::Member,
         bind: Some("127.0.0.1:0".parse().unwrap()),
         relays: relays.iter().map(|u| RelaySpec::new(*u)).collect(),
         extra_roots: vec![],
@@ -86,14 +88,14 @@ async fn member(
     })
     .await
     .unwrap();
-    let serving = node.clone();
+    let serving = transport.clone();
     let handler = Arc::new(Empty(me.clone()));
     tokio::spawn(async move { serving.serve(handler).await });
-    node
+    transport
 }
 
 /// Dial with no address information, retrying for up to `limit`.
-async fn dial(from: &Node, to: &NodeIdentity, limit: Duration) -> Result<PeerConn, NetError> {
+async fn dial(from: &Transport, to: &Identity, limit: Duration) -> Result<MemberConn, NetError> {
     let start = Instant::now();
     loop {
         match from.connect(to, &[], true).await {
@@ -126,13 +128,13 @@ async fn reaches_members_on_either_lighthouse() {
     // and `on_b` are each connected to exactly one, so whichever `x` chose,
     // one of them is on the other lighthouse.
     let (x, on_a, on_b) = (secret(51), secret(52), secret(53));
-    let node_x = member(&x, &[&on_a, &on_b], &[&url_a, &url_b]).await;
-    let node_a = member(&on_a, &[&x], &[&url_a]).await;
-    let node_b = member(&on_b, &[&x], &[&url_b]).await;
+    let member_x = member(&x, &[&on_a, &on_b], &[&url_a, &url_b]).await;
+    let member_a = member(&on_a, &[&x], &[&url_a]).await;
+    let member_b = member(&on_b, &[&x], &[&url_b]).await;
 
     let limit = Duration::from_secs(20);
-    let to_a = dial(&node_x, &on_a.identity(), limit).await;
-    let to_b = dial(&node_x, &on_b.identity(), limit).await;
+    let to_a = dial(&member_x, &on_a.identity(), limit).await;
+    let to_b = dial(&member_x, &on_b.identity(), limit).await;
     assert!(
         to_a.is_ok(),
         "member on lighthouse A unreachable: {:?}",
@@ -146,8 +148,8 @@ async fn reaches_members_on_either_lighthouse() {
     assert_eq!(to_a.unwrap().announcements().await.unwrap().len(), 1);
     assert_eq!(to_b.unwrap().announcements().await.unwrap().len(), 1);
 
-    for node in [node_x, node_a, node_b] {
-        node.close().await;
+    for transport in [member_x, member_a, member_b] {
+        transport.close().await;
     }
     lh_a.shutdown().await.unwrap();
     lh_b.shutdown().await.unwrap();
@@ -169,23 +171,23 @@ async fn carries_on_when_one_lighthouse_goes_away() {
 
     // Both members know both lighthouses.
     let (x, y) = (secret(61), secret(62));
-    let node_x = member(&x, &[&y], &[&url_a, &url_b]).await;
-    let node_y = member(&y, &[&x], &[&url_a, &url_b]).await;
+    let member_x = member(&x, &[&y], &[&url_a, &url_b]).await;
+    let member_y = member(&y, &[&x], &[&url_a, &url_b]).await;
     // No connection is made beforehand: the members must not know a direct
     // way to each other, or the test would pass without any lighthouse.
-    assert!(node_x.wait_online(Duration::from_secs(10)).await);
-    assert!(node_y.wait_online(Duration::from_secs(10)).await);
+    assert!(member_x.wait_online(Duration::from_secs(10)).await);
+    assert!(member_y.wait_online(Duration::from_secs(10)).await);
     eprintln!(
         "before: x on A = {}, y on A = {}",
-        node_x.relay_connected(&url_a),
-        node_y.relay_connected(&url_a)
+        member_x.relay_connected(&url_a),
+        member_y.relay_connected(&url_a)
     );
 
     // Lighthouse A disappears. The members must find each other through B,
     // without being restarted.
     lh_a.shutdown().await.unwrap();
     let start = Instant::now();
-    let again = dial(&node_x, &y.identity(), Duration::from_secs(90)).await;
+    let again = dial(&member_x, &y.identity(), Duration::from_secs(90)).await;
     eprintln!(
         "reconnected after losing a lighthouse in {:?}",
         start.elapsed()
@@ -196,7 +198,7 @@ async fn carries_on_when_one_lighthouse_goes_away() {
         again.err().map(|e| e.to_string())
     );
 
-    node_x.close().await;
-    node_y.close().await;
+    member_x.close().await;
+    member_y.close().await;
     lh_b.shutdown().await.unwrap();
 }

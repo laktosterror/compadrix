@@ -31,8 +31,8 @@ or not tested are listed at the end.
 |---|---|
 | member | A machine running compadrix in the default mode. |
 | lighthouse | A machine running compadrix in lighthouse mode: a relay with a public address. |
-| publisher | The member that built a path and signed the manifest listing it. |
-| manifest | A publisher's signed list of the paths it shares. |
+| builder | The member that built a path and signed the manifest listing it. |
+| manifest | A builder's signed list of the paths it shares. |
 
 ## Roles
 
@@ -83,7 +83,7 @@ also the iroh endpoint id used to dial the machine.
 
 iroh authenticates the Ed25519 key in TLS. On the first stream of every
 connection each side then sends its full ML-DSA-87 public key and a hybrid
-signature over keying material exported from that TLS session. A peer is
+signature over keying material exported from that TLS session. A member is
 accepted only if the key matches a configured identity and both signatures
 verify, so the proof cannot be replayed on another connection.
 
@@ -153,7 +153,7 @@ services.compadrix.publish = [ "myapp" "mytool" ];
 - "Upstream" means signed by a key named in `upstreamKeys` (default
   `cache.nixos.org-1`) or present in one of `upstreamCaches`.
 - The manifest lists `{store path, narHash, narSize, references, deriver}`
-  per path and is signed with the publisher's hybrid key. Its version follows
+  per path and is signed with the builder's hybrid key. Its version follows
   wall-clock time, so it never goes backwards even if state is lost.
 - `compadrix publish`, `unpublish` and `published` manage the list by hand.
   `keepGenerations` keeps only the newest N builds per package.
@@ -166,10 +166,10 @@ Each member runs a binary cache for its local Nix on `127.0.0.1:37515`.
 
 1. Nix asks for `<hash>.narinfo`. The cache reports `Priority: 50`, which
    sorts after cache.nixos.org, so Nix only asks for paths upstream lacks and
-   a publisher can never shadow an upstream path.
+   a builder can never shadow an upstream path.
 2. The daemon asks every reachable member what it offers (at most every 30 s)
-   and keeps, per publisher, the newest manifest whose signature verifies.
-   Only entries whose name is accepted from that publisher are used.
+   and keeps, per builder, the newest manifest whose signature verifies.
+   Only entries whose name is accepted from that builder are used.
 3. A miss is answered from memory. A hit is answered with a narinfo signed by
    a **local-only Nix key**, the only compadrix key Nix trusts. It is created
    on the machine and reaches Nix through
@@ -178,7 +178,7 @@ Each member runs a binary cache for its local Nix on `127.0.0.1:37515`.
    the wire and uncompressed on loopback. Nix checks it against the `NarHash`
    from the signed manifest.
 
-A member remembers the newest manifest of each publisher on disk and never
+A member remembers the newest manifest of each builder on disk and never
 adopts an older one, whoever delivers it.
 
 Two delays follow from this. A running member sees a new publication within
@@ -189,25 +189,50 @@ was published is not asked for again until that expires.
 ## Re-sharing
 
 A member serves every path of a known manifest that is valid in its own
-store, and passes the publisher's signed manifest along with it. The receiver
-checks the publisher's signature and Nix checks the content, so the member
+store, and passes the builder's signed manifest along with it. The receiver
+checks the builder's signature and Nix checks the content, so the member
 that delivers the bytes needs no trust for them. A build therefore stays
-available while any member that has it is up, even if its publisher is not.
+available while any member that has it is up, even if its builder is not.
 
 ## Copies
 
 When a member publishes or withdraws a build it tells every member it can
 reach at that moment. A member that is told, and whose `replicate` setting
-allows it (`on-ac` by default: only on mains power), asks its own Nix to
-fetch the latest build of each package it accepts from that publisher and
+allows it (`off` by default; `on-ac` or `always` to copy), asks its own Nix to
+fetch the latest build of each package it accepts from that builder and
 pins it with a GC root. It then holds the build: it is already in the store
 when needed there, and it can be served after the builder has gone away.
 
-Only the latest build of a package is copied. The publisher marks it in its
+Only the latest build of a package is copied. The builder marks it in its
 signed manifest: per name in `publish`, the build published last. When a
 newer build arrives the copy of the older one is unpinned, as are copies of
-builds the publisher withdraws; Nix removes them at its next garbage
+builds the builder withdraws; Nix removes them at its next garbage
 collection. Older builds stay published and are fetched on demand.
+
+News travels from member to member. A member that learns of a newer list of
+builds, or comes to hold other builds than before, tells the members it is
+connected to that something changed. Each of them asks only the one that
+told it, and passes the news on only if it learned something itself, so it
+dies out once everybody knows. This is how a member that cannot reach a
+builder directly (one without a lighthouse, the other without local
+discovery; a closed firewall in between) still gets a copy ahead of time,
+from a member that holds one, and hears when a build is withdrawn. A member
+passes on the lists of builds it knows even when it holds none of them.
+Who may install what does not change: a list is only ever taken in from a
+builder that the receiving member lists itself, under `accept`.
+
+Copies do not outlive their builder for ever. Each member remembers when
+it last heard from every other member. Once a member has not been seen for
+`keepCopiesDays` (30 by default), the copies of its builds are unpinned, and
+no new ones are made on its behalf until it shows up again. Copies of a
+machine that is no longer a member are unpinned as well. This is looked at
+shortly after the daemon starts and a few times a day.
+
+Unpinning removes only the pin compadrix placed. A build the machine uses
+itself is still held by whatever uses it (a system generation, a profile),
+so letting go of a copy never takes anything away from a running system.
+In the same spirit the module sets Nix's `fallback`, so a build that was
+offered but could not be fetched is built locally instead of failing.
 
 Across members, only the highest version of a package is copied. If one
 member still publishes `myapp-1.3` while another publishes `myapp-1.7`, the
@@ -254,7 +279,7 @@ by another member.
    up and can carry multicast (not loopback, not tunnels), whatever the
    default route is, and the interfaces are looked at again every 15
    seconds, so a network joined later is used. It needs UDP 5353 and the
-   peer port open on both sides; `openFirewall` does that.
+   port members connect on (`peerPort`) open on both sides; `openFirewall` does that.
 3. A lighthouse: both members hold a connection to it, it relays their first
    packets, and iroh then tries to establish a direct path, staying on the
    relay if that fails.
@@ -278,9 +303,9 @@ minute; members already on another one are unaffected.
   and forwards end-to-end encrypted packets. It has no list of members.
 - **Pinning.** The lighthouse has its own `cpx1…` identity and proves it,
   with a hybrid signature bound to the session, to members that set
-  `lighthouses.<name>.key`. A member does not dial peers through a pinned
+  `lighthouses.<name>.key`. A member does not dial members through a pinned
   lighthouse until it has done so.
-- **Limits.** A per-client rate limit in the relay; a daily byte quota and a
+- **Limits.** A per-member rate limit in the relay; a daily byte quota and a
   connection cap per source address (an IPv4 address or an IPv6 /64),
   enforced by a small TCP proxy in front of the relay; an optional shared
   access token.
@@ -309,7 +334,7 @@ connection instead of having to find a way to it themselves.
 
 ```
 Hello          { version, ML-DSA-87 public key, hybrid signature over the session }
-Announcements  -> [ { publisher, publisher key, signed manifest, have: [hash] } ]
+Announcements  -> [ { builder, builder key, signed manifest, have: [hash] } ]
 Nar            { hash } -> zstd byte stream
 ```
 
@@ -340,7 +365,7 @@ to members and is only shown.
 | Party | Can | Cannot |
 |---|---|---|
 | A member with packages in `accept` | Supply paths with those names that upstream lacks. Nix cannot verify such paths, so it is trusted to build them. | Supply any other path, or replace one upstream provides. |
-| A member without `accept` | Connect, fetch, and pass on other publishers' builds. | Have anything it built accepted. |
+| A member without `accept` | Connect, fetch, and pass on other builders' builds. | Have anything it built accepted. |
 | A lighthouse | See who is online; refuse service. | Read or alter traffic. |
 | A stranger | Reach a member's socket through a lighthouse. | Get past the handshake. |
 
@@ -357,7 +382,7 @@ to members and is only shown.
   when both were on the one that left).
 - A NixOS VM test with a lighthouse and three members: publishing by build
   hook, fetching through a pinned, token-protected lighthouse, accept lists,
-  re-sharing after the publisher is switched off, idle exit and wake-up,
+  re-sharing after the builder is switched off, idle exit and wake-up,
   restarts, first-time setup, and hosts with a restricted `allowed-users`.
   The lighthouse runs without TLS in that test.
 - A second VM test with three members and no lighthouse or configured
@@ -367,12 +392,12 @@ to members and is only shown.
   reaches nobody. After a member's network goes down and comes back, a new
   build still arrives: that member connects to the others afresh, and an
   announcement that could not be delivered is tried again for a minute;
-  after that the publisher waits, and tells the member when it connects.
+  after that the builder waits, and tells the member when it connects.
 
 ## Not built or not tested
 
 - Content-addressed derivations, which would remove the need to trust a
-  publisher for the paths it builds.
+  builder for the paths it builds.
 - The nix-darwin module and the macOS build have never been run.
 - mDNS on a real network, and hole punching through real NAT. mDNS does
   not run over IPv6, so a network without IPv4 needs a lighthouse or

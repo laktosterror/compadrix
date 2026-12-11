@@ -368,6 +368,12 @@ fn member_view(m: &Value) -> MemberView {
             None,
             Some(format!("update all members together: {name} runs {runs}")),
         )
+    } else if let Some(err) = str_of(m, "last_error").filter(|e| e.starts_with(TURNED_AWAY)) {
+        // Something to act on: the other side refuses this machine.
+        (
+            Some("turned away".to_owned()),
+            Some(format!("{name}: {err}")),
+        )
     } else {
         (str_of(m, "last_error").map(short_reason), None)
     };
@@ -487,6 +493,9 @@ fn write_reach(out: &mut String, status: &Value, indent: &str, style: Style) {
         let _ = writeln!(out, "{indent}{label:<13} {mark}{text}");
     }
 }
+
+/// How the error starts when a member hangs up on this machine's hello.
+const TURNED_AWAY: &str = "it turned this machine away";
 
 /// A connection error in a few words, for a table cell.
 fn short_reason(error: &str) -> String {
@@ -1501,6 +1510,24 @@ mod tests {
             render_live(&status, plain())
                 .0
                 .contains("Unknown\n  2 machines")
+        );
+    }
+
+    #[test]
+    fn a_member_that_turns_this_machine_away_gets_a_note() {
+        let mut status = healthy();
+        status["members"] = serde_json::json!([
+            {"name": "old-box", "identity": OTHER, "connected": false,
+             "last_error": "it turned this machine away: it does not list this machine as a member, or it runs an older compadrix that cannot work with this one",
+             "last_attempt_secs_ago": 8, "accept": [], "accepted": 0, "offers": 0, "publishes": 0}
+        ]);
+        let (text, _) = render_live(&status, plain());
+        assert!(text.contains("offline 8s · turned away"), "{text}");
+        assert!(
+            text.contains(
+                "▲ old-box: it turned this machine away: it does not list this machine as a member"
+            ),
+            "{text}"
         );
     }
 

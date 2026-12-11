@@ -10,17 +10,18 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use compadrix_core::{NodeIdentity, StorePath};
+use compadrix_core::{Identity, StorePath};
 use compadrix_store::Store;
 use tracing::{debug, info, warn};
 
 use crate::{
     activity::Activity,
-    peers::Peers,
+    members::Members,
     power::Replicate,
-    publisher::{compare_versions, name_matches, package_name, version_of},
+    publishing::{compare_versions, name_matches, package_name, version_of},
 };
 
 #[derive(Debug, Clone)]
@@ -30,6 +31,8 @@ pub struct ReplicateSettings {
     pub only: Vec<String>,
     pub power_supplies: PathBuf,
     pub state_dir: PathBuf,
+    /// Days to keep copies of a member's builds after it was last seen.
+    pub keep_days: Option<u64>,
 }
 
 /// One build held as a copy.
@@ -45,22 +48,30 @@ pub struct CopyStatus {
     path: String,
 }
 
+/// How often, and how long apart at first, a member that announced a
+/// change and then gave no answer is asked again.
+const ASK_AGAIN: u8 = 4;
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
+
 pub struct Replicator<S> {
     store: Arc<S>,
-    peers: Arc<Peers>,
+    members: Arc<Members>,
     activity: Activity,
     settings: ReplicateSettings,
     /// One copy run at a time.
     running: tokio::sync::Mutex<()>,
     /// Members whose announcement arrived while a run was in progress.
-    pending: Mutex<HashSet<NodeIdentity>>,
-    /// The names of the builds this machine publishes itself.
+    pending: Mutex<HashSet<Identity>>,
+    /// The builds this machine publishes itself.
     own: OwnBuilds,
+    /// The members' news the copies were last brought in line with.
+    synced: std::sync::atomic::AtomicU64,
+    /// Times in a row a member with news could not be asked.
+    unanswered: Mutex<HashMap<Identity, u8>>,
 }
 
-/// Lists the names of the builds this machine publishes, such as
-/// `myapp-1.7`.
-pub type OwnBuilds = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// Lists the builds this machine publishes itself.
+pub type OwnBuilds = Arc<dyn Fn() -> Vec<StorePath> + Send + Sync>;
 
 impl<S> std::fmt::Debug for Replicator<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,7 +84,7 @@ impl<S> std::fmt::Debug for Replicator<S> {
 impl<S: Store> Replicator<S> {
     pub fn new(
         store: Arc<S>,
-        peers: Arc<Peers>,
+        members: Arc<Members>,
         activity: Activity,
         settings: ReplicateSettings,
         own: OwnBuilds,
@@ -81,11 +92,13 @@ impl<S: Store> Replicator<S> {
         Self {
             own,
             store,
-            peers,
+            members,
             activity,
             settings,
             running: tokio::sync::Mutex::new(()),
             pending: Mutex::default(),
+            synced: std::sync::atomic::AtomicU64::new(0),
+            unanswered: Mutex::default(),
         }
     }
 
@@ -104,10 +117,10 @@ impl<S: Store> Replicator<S> {
             return copies;
         };
         while let Ok(Some(member)) = members.next_entry().await {
-            let Ok(identity) = member.file_name().to_string_lossy().parse::<NodeIdentity>() else {
+            let Ok(identity) = member.file_name().to_string_lossy().parse::<Identity>() else {
                 continue;
             };
-            let from = self.peers.name_of(&identity);
+            let from = self.members.name_of(&identity);
             let Ok(mut links) = tokio::fs::read_dir(member.path()).await else {
                 continue;
             };
@@ -167,7 +180,7 @@ impl<S: Store> Replicator<S> {
 
     /// `from` announced a change. Returns at once; copying happens in the
     /// background.
-    pub fn announced(self: &Arc<Self>, from: NodeIdentity) {
+    pub fn announced(self: &Arc<Self>, from: Identity) {
         if !self.settings.policy.wanted(&self.settings.power_supplies) {
             debug!("a member announced new builds; not copying (replicate is off, or on battery)");
             return;
@@ -179,8 +192,58 @@ impl<S: Store> Replicator<S> {
         tokio::spawn(async move { this.drain().await });
     }
 
+    /// What this machine publishes changed. A build it publishes itself is
+    /// not held as a copy of another member's, and one it stopped
+    /// publishing may be: bring the copies in line.
+    pub fn own_changed(self: &Arc<Self>) {
+        self.announced(self.members.me());
+    }
+
+    /// `from` said it had news and then gave no answer: its announcement
+    /// must not be lost for that. Ask again a few times.
+    fn ask_again(self: &Arc<Self>, from: Identity) {
+        let tries = {
+            let Ok(mut unanswered) = self.unanswered.lock() else {
+                return;
+            };
+            let tries = unanswered.entry(from).or_insert(0);
+            *tries += 1;
+            *tries
+        };
+        if tries > ASK_AGAIN {
+            if let Ok(mut u) = self.unanswered.lock() {
+                u.remove(&from);
+            }
+            return;
+        }
+        debug!(member = %self.members.name_of(&from), tries, "a member with news gave no answer; asking again shortly");
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ASK_AGAIN_AFTER * u32::from(tries)).await;
+            this.announced(from);
+        });
+    }
+
+    /// Bring the copies in line when something was learned about the
+    /// members' builds that the last run did not cover: a list that came
+    /// in while Nix was asking, or while a run was under way.
+    pub fn follow_news(self: &Arc<Self>) {
+        let this = self.clone();
+        let mut news = self.members.news();
+        tokio::spawn(async move {
+            while news.changed().await.is_ok() {
+                // A run that is learning this itself notes it in a moment.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let now = *news.borrow_and_update();
+                if now != this.synced.load(std::sync::atomic::Ordering::SeqCst) {
+                    this.own_changed();
+                }
+            }
+        });
+    }
+
     /// Work through the announcements received so far.
-    async fn drain(&self) {
+    async fn drain(self: &Arc<Self>) {
         // A run in progress picks up what was just queued.
         let Ok(_running) = self.running.try_lock() else {
             return;
@@ -202,17 +265,44 @@ impl<S: Store> Replicator<S> {
 
     /// `from` announced a change: bring the copies in line with what the
     /// members offer now.
-    async fn copy_from(&self, from: NodeIdentity) {
-        self.peers.refresh_after_word_from(&from).await;
+    async fn copy_from(self: &Arc<Self>, from: Identity) {
+        // A member that said something changed is asked by itself; the
+        // others' answers stand. This machine's own changes, and a start,
+        // are a reason to ask everyone.
+        let learned = if from == self.members.me() {
+            self.members.refresh_after_word_from(&from).await
+        } else {
+            match self.members.refresh_from(&from).await {
+                Some(learned) => {
+                    if let Ok(mut u) = self.unanswered.lock() {
+                        u.remove(&from);
+                    }
+                    learned
+                }
+                None => {
+                    self.ask_again(from);
+                    false
+                }
+            }
+        };
+        // What follows covers everything learned up to here.
+        self.synced.store(
+            *self.members.news().borrow(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let mut changed = false;
+        // First let go of what should not be held any more, so the reason
+        // is on record before the copies are brought in line below.
+        self.tidy().await;
         // The latest build of each package from every member whose builds
         // are accepted. Older ones are fetched only when something asks.
-        let offers: Vec<(NodeIdentity, Vec<StorePath>)> = self
-            .peers
+        let offers: Vec<(Identity, Vec<StorePath>)> = self
+            .members
             .member_identities()
             .into_iter()
             .map(|member| {
                 let latest = self
-                    .peers
+                    .members
                     .accepted_from(&member)
                     .into_iter()
                     .filter(|e| e.latest)
@@ -228,12 +318,12 @@ impl<S: Store> Replicator<S> {
         // Of one package, only the highest version on offer is copied: a
         // member still on an old version does not fill the others with it.
         // What this machine publishes itself counts too.
-        let own = (self.own)();
+        let own: HashSet<StorePath> = (self.own)().into_iter().collect();
         let mut highest: HashMap<String, String> = HashMap::new();
         let names = offers
             .iter()
             .flat_map(|(_, paths)| paths.iter().map(|p| p.name().to_owned()))
-            .chain(own);
+            .chain(own.iter().map(|p| p.name().to_owned()));
         for name in names {
             let version = version_of(&name).to_owned();
             highest
@@ -245,7 +335,21 @@ impl<S: Store> Replicator<S> {
                 })
                 .or_insert(version);
         }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         for (member, latest) in offers {
+            // Nothing is copied on behalf of a member that has been away
+            // for longer than copies are kept; it has to show up first.
+            let latest = if self.gone_too_long(&member, now) {
+                Vec::new()
+            } else {
+                latest
+            };
+            // A build this machine made and publishes itself is not a copy
+            // of somebody else's, even when another member built the very
+            // same thing: it is here, and pinned, on its own account.
+            let latest: Vec<StorePath> = latest.into_iter().filter(|p| !own.contains(p)).collect();
             let (wanted, older): (Vec<StorePath>, Vec<StorePath>) =
                 latest.into_iter().partition(|p| {
                     highest
@@ -255,26 +359,35 @@ impl<S: Store> Replicator<S> {
             for path in &older {
                 debug!(
                     build = %path.name(),
-                    from = %self.peers.name_of(&member),
+                    from = %self.members.name_of(&member),
                     "not copying: a newer version of the package is on offer"
                 );
             }
-            self.sync_member(member, &wanted).await;
+            changed |= self.sync_member(member, &wanted).await;
+        }
+        // News travels member to member: one that cannot reach the builder
+        // hears of a new or withdrawn build from those that can, and that a
+        // build can now be had here. A member passes news on only when it
+        // learned something or holds other builds than before, so it dies
+        // out once everybody knows.
+        if learned || changed {
+            self.members.tell_others(Some(from)).await;
         }
     }
 
-    /// Hold exactly `wanted` as copies of `member`'s builds.
-    async fn sync_member(&self, from: NodeIdentity, wanted: &[StorePath]) {
-        let name = self.peers.name_of(&from);
+    /// Hold exactly `wanted` as copies of `member`'s builds. Returns whether
+    /// anything was copied, pinned or let go.
+    async fn sync_member(&self, from: Identity, wanted: &[StorePath]) -> bool {
+        let name = self.members.name_of(&from);
         // Drop copies of builds that are no longer wanted: withdrawn,
         // superseded, or older than what another member offers.
-        self.forget_withdrawn(&from, wanted).await;
+        let mut changed = self.forget_withdrawn(&from, wanted).await > 0;
 
         let present: HashSet<StorePath> = match self.store.valid_paths(wanted).await {
             Ok(valid) => valid.into_iter().collect(),
             Err(e) => {
                 warn!(error = %e, "could not ask Nix which paths are in the store; not copying");
-                return;
+                return changed;
             }
         };
         let pins = self.roots_dir().join(from.to_string());
@@ -286,25 +399,85 @@ impl<S: Store> Replicator<S> {
             if held && pins.join(path.basename()).is_symlink() {
                 continue;
             }
+            // Known of, but no member that can be reached holds it yet: it
+            // is fetched when one of them says it does.
+            if !held && !self.members.offered(path.hash()) {
+                debug!(build = %path.name(), from = %name, "not copying yet: nobody reachable holds it");
+                continue;
+            }
             match self.store.replicate(path, &pins).await {
                 Ok(()) if held => {
-                    debug!(build = %path.name(), from = %name, "pinned a build that was already here")
+                    changed = true;
+                    debug!(build = %path.name(), from = %name, "pinned a build that was already here");
                 }
-                Ok(()) => info!(build = %path.name(), from = %name, "copied a published build"),
+                Ok(()) => {
+                    changed = true;
+                    info!(build = %path.name(), from = %name, "copied a published build");
+                }
                 Err(e) => {
                     warn!(build = %path.name(), from = %name, error = %e, "could not copy a published build");
                 }
             }
         }
+        changed
+    }
+
+    /// Let go of copies nobody is answerable for any more: those of a
+    /// machine that is no longer a member, and those of a member that has
+    /// not been heard from for longer than copies are kept. Only this
+    /// machine's pin is removed; a build it uses itself stays, held by what
+    /// uses it, and Nix removes the rest at its next garbage collection.
+    /// Runs whether or not copies are being made.
+    pub async fn tidy(&self) {
+        let members = self.members.member_identities();
+        let Ok(mut dirs) = tokio::fs::read_dir(self.roots_dir()).await else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        while let Ok(Some(dir)) = dirs.next_entry().await {
+            let Ok(identity) = dir.file_name().to_string_lossy().parse::<Identity>() else {
+                continue;
+            };
+            let held = std::fs::read_dir(dir.path()).map_or(0, Iterator::count);
+            if held == 0 {
+                continue;
+            }
+            if !members.contains(&identity) {
+                self.forget_withdrawn(&identity, &[]).await;
+                info!(
+                    copies = held,
+                    "let go of the copies from a machine that is no longer a member"
+                );
+            } else if self.gone_too_long(&identity, now) {
+                self.forget_withdrawn(&identity, &[]).await;
+                info!(
+                    member = %self.members.name_of(&identity),
+                    copies = held,
+                    days = self.settings.keep_days.unwrap_or(0),
+                    "let go of the copies from a member that has not been seen for too long"
+                );
+            }
+        }
+    }
+
+    /// Whether `member` has been away for longer than its copies are kept.
+    fn gone_too_long(&self, member: &Identity, now: u64) -> bool {
+        match (self.settings.keep_days, self.members.last_seen(member)) {
+            (Some(days), Some(seen)) => now.saturating_sub(seen) > days * 86_400,
+            _ => false,
+        }
     }
 
     /// Remove the GC roots of copies that `from` has withdrawn, so they can
     /// be collected.
-    async fn forget_withdrawn(&self, from: &NodeIdentity, wanted: &[StorePath]) {
+    async fn forget_withdrawn(&self, from: &Identity, wanted: &[StorePath]) -> usize {
         let dir = self.roots_dir().join(from.to_string());
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-            return;
+            return 0;
         };
+        let mut dropped = 0;
         while let Ok(Some(entry)) = entries.next_entry().await {
             let base = entry.file_name().to_string_lossy().into_owned();
             let Ok(path) = StorePath::from_basename(&base) else {
@@ -313,7 +486,9 @@ impl<S: Store> Replicator<S> {
             if !wanted.contains(&path) {
                 debug!(build = %path.name(), "forgetting a copy of a withdrawn build");
                 let _ = self.store.remove_root(&path, &dir).await;
+                dropped += 1;
             }
         }
+        dropped
     }
 }

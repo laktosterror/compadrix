@@ -1,4 +1,4 @@
-# compadrix
+| `replicate` | `off` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. Set `always` on one machine that is always on. |# compadrix
 
 A peer-to-peer Nix binary cache for **your own packages**. Machines you trust
 share their builds directly with each other, so only one of them has to
@@ -11,14 +11,18 @@ See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
 
 - **Shares only what you name.** A member publishes the packages listed in
   `publish`, never what cache.nixos.org already has.
-- **Copies ahead of time.** When a member publishes a build, the members
-  that are up take a copy of it. A later rebuild finds it in the store and
-  neither downloads nor compiles.
+- **Fetches when Nix asks.** A rebuild that needs a build a member holds
+  downloads it from that member instead of compiling.
+- **Can copy ahead of time.** A machine set to `replicate = "always"`,
+  typically one that is always on, takes a copy of each build as it is
+  published. The build then stays available when its builder is off.
 - **Keeps it tidy.** Only the latest build of a package is copied, and of
   one package only the highest version on offer. A machine still on an old
   version does not fill the others with it.
 - **Serves from anyone.** Every member re-shares what it holds, so a build
-  stays available when the machine that made it is off.
+  stays available when the machine that made it is off. News of a new or
+  withdrawn build travels from member to member, so it also reaches
+  machines that cannot connect to the builder directly.
 - **Works across networks.** Members find each other on the local network
   by themselves. An optional lighthouse you host lets them connect from
   anywhere, directly when the networks allow it and relayed otherwise.
@@ -26,6 +30,10 @@ See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
   and its key.
 - **Is post-quantum.** Signatures are Ed25519 **and** ML-DSA-87; both must
   verify. Key exchange is X25519MLKEM768 and nothing else.
+- **Never makes a machine depend on the others.** If nobody can supply a
+  build, or a download fails half way, Nix builds it locally as if
+  compadrix were not there. Copies are an extra: a machine keeps what it
+  uses whatever happens to them.
 - **Is power-aware.** A member stays up on mains power. On battery it exits
   when idle and is woken when needed.
 
@@ -95,6 +103,13 @@ inputs.compadrix.url = "github:laktosterror/compadrix";
    # only fetches and re-shares
    services.compadrix = { member.enable = true; openFirewall = true; };
 
+   # always on: keeps the latest builds for when their builder is off
+   services.compadrix = {
+     member.enable = true;
+     replicate = "always";
+     openFirewall = true;
+   };
+
    # lighthouse on a small server
    services.compadrix = {
      lighthouse.enable = true;
@@ -107,8 +122,38 @@ From then on, a build named `myapp` or `myapp-<something>` made on a
 publishing member is offered to the others. Run `compadrix status` on each
 member to check.
 
+### Getting the same build on every machine
+
 For a build to be reused, both machines must evaluate the package to the
 **same store path**: same source revision, same nixpkgs, same architecture.
+The version number plays no part. Two machines that both build `myapp-1.2`
+from different commits, or with different nixpkgs, get different builds,
+and neither can use the other's.
+
+- **Machines that share one `flake.lock`** (one config repo, the same
+  commit) get identical builds without further thought.
+- **Machines with their own lock files** differ in nixpkgs sooner or later.
+  If the package's flake is told to use each machine's nixpkgs,
+
+  ```nix
+  inputs.myapp.inputs.nixpkgs.follows = "nixpkgs";   # drop this line
+  ```
+
+  every machine builds it differently. Drop the `follows` for the packages
+  you share. The package is then built with the nixpkgs pinned in its own
+  repository, and its store path depends only on its own commit: the same
+  on every machine that imports that commit. The price is a second copy of
+  some libraries on disk.
+
+To check, compare on both machines:
+
+```console
+$ nix eval --raw .#nixosConfigurations.<host>.pkgs.myapp.outPath
+```
+
+When a machine builds something a member already has under the same name
+and version, its journal says so: `built here although a member has a
+build with the same name and version: the inputs differ`.
 
 ## Commands
 
@@ -118,7 +163,7 @@ For a build to be reused, both machines must evaluate the package to the
 | `compadrix status --live` | The same, kept up to date until `q` or Ctrl-C, with recent events. |
 | `compadrix identity` | Print this machine's identity. `--lighthouse` for its lighthouse identity. |
 | `compadrix seen` | List machines that are not members but were noticed, each with a line to paste into the configuration. See below. |
-| `compadrix published` | List what this member shares. |
+| `compadrix published` | List what this member shares. Any user may ask; publishing and unpublishing need root. |
 | `compadrix publish <path>…` | Share store paths explicitly, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 
@@ -163,6 +208,7 @@ anna-laptop  knocked through vps 2m ago · key checked · compadrix 1.9.0
 | `members.<name>.addrs` | `[ ]` | Known addresses of a member, such as a forwarded port or a VPN address. |
 | `replicate` | `on-ac` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. |
 | `replicateOnly` | `[ ]` | Package names to copy; empty copies everything accepted. |
+| `keepCopiesDays` | `30` | Days a member's builds are kept as copies after it was last seen. `null` for no limit. |
 | `keepGenerations` | `null` | Publish only the newest N builds per package. |
 | `publishDependencies` | `false` | Also share differently named, non-upstream paths a build depends on. |
 | `upstreamCaches` | cache.nixos.org | Paths found there are not published. |
@@ -198,6 +244,7 @@ updated at any time.
 | Publishing | `published build=…`, `announced the change to the members that are up` |
 | Copies | `copied a published build build=… from=desktop` |
 | A newcomer | `a machine that is not a member tried to connect`, `… is on the local network` (once each; see `compadrix seen`) |
+| A cache miss explained | `built here although a member has a build with the same name and version: the inputs differ, so theirs could not be used` |
 | A copy saved work | `a copied build is now in use here: no download or build was needed` |
 | Fetching on demand | `Nix asked for a build a member offers`, `fetching path=… from=desktop` |
 | Network changes | `this machine's network changed: connecting to the members again` |
@@ -216,7 +263,7 @@ separate build (`compadrix-deps`) that is shared too.
 - A member is trusted to build the packages you list under `accept` for it,
   and nothing else. Nix cannot verify the contents of such builds, so list
   only what you would let that machine build for you.
-- Only a publisher's signature is trusted, whoever delivers the bytes.
+- Only a builder's signature is trusted, whoever delivers the bytes.
 - compadrix sorts after cache.nixos.org, so a member cannot replace a path
   that upstream provides.
 - The ML-DSA and ML-KEM implementations are the RustCrypto `ml-dsa` and
@@ -256,7 +303,7 @@ $ nix flake check        # tests, clippy and two NixOS VM tests
 | `compadrix-crypto` | Hybrid identity and signatures, the key exchange group, the local Nix key |
 | `compadrix-store` | Nix store access and an in-memory store for tests |
 | `compadrix-net` | Transport, handshake, local discovery, requests |
-| `compadrix-daemon` | Local cache server, publisher, copies, lighthouse |
+| `compadrix-daemon` | Local cache server, publishing, copies, lighthouse |
 | `compadrix` | The CLI |
 
 ## License

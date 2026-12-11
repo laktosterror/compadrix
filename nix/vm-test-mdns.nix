@@ -46,7 +46,7 @@ pkgs.testers.runNixOSTest {
   name = "compadrix-mdns";
 
   nodes.builder = {
-    imports = [ (member "publisher") ];
+    imports = [ (member "builder") ];
     services.compadrix = {
       publish = [ "myapp" ];
       upstreamCaches = [ ];
@@ -57,7 +57,7 @@ pkgs.testers.runNixOSTest {
   };
 
   nodes.laptop = {
-    imports = [ (member "client") ];
+    imports = [ (member "hub") ];
     services.compadrix.openFirewall = true;
   };
 
@@ -82,7 +82,7 @@ pkgs.testers.runNixOSTest {
 
   # A member whose firewall was left shut.
   nodes.closed = {
-    imports = [ (member "client2") ];
+    imports = [ (member "laptop") ];
   };
 
   testScript = ''

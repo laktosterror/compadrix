@@ -1,4 +1,4 @@
-//! A compadrix network node.
+//! A compadrix network member.
 
 use std::{
     collections::HashMap,
@@ -9,7 +9,7 @@ use std::{
 
 use async_compression::tokio::bufread::ZstdDecoder;
 use compadrix_core::{
-    NodeIdentity, StoreHash,
+    Identity, StoreHash,
     wire::{ALPN, ALPN_LIGHTHOUSE, Announcement, MAX_MANIFEST_FRAME, NarHeader, Request},
 };
 use compadrix_crypto::SecretIdentity;
@@ -48,7 +48,7 @@ impl RelaySpec {
 
 /// Starts answering a member's requests on a connection.
 #[derive(Clone)]
-struct ServeOn(Arc<dyn Fn(Connection, NodeIdentity) + Send + Sync>);
+struct ServeOn(Arc<dyn Fn(Connection, Identity) + Send + Sync>);
 
 impl std::fmt::Debug for ServeOn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,18 +124,18 @@ pub struct RelayState {
     /// Whether a connection to the relay is established right now.
     pub connected: bool,
     /// Whether the relay is this endpoint's home relay. Only the home relay
-    /// is kept connected; others are used only when a peer needs them.
+    /// is kept connected; others are used only when a member needs them.
     pub home: bool,
     /// The most recent connection error, while not connected.
     pub last_error: Option<String>,
 }
 
-/// The network path a peer connection currently uses.
+/// The network path a member connection currently uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathInfo {
     /// `true` for a direct IP path, `false` through a relay.
     pub direct: bool,
-    /// The peer's IP address and port, or the relay URL.
+    /// The member's IP address and port, or the relay URL.
     pub addr: String,
     pub rtt: Duration,
 }
@@ -144,18 +144,18 @@ pub struct PathInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Dial only.
-    Client,
-    /// Accept peers and serve a [`Handler`].
-    Peer,
+    Outbound,
+    /// Accept members and serve a [`Handler`].
+    Member,
     /// Accept anyone, only to prove the lighthouse identity.
     Lighthouse,
 }
 
 #[derive(Debug, Clone)]
-pub struct NodeConfig {
+pub struct TransportConfig {
     pub secret: Arc<SecretIdentity>,
     /// Trusted identities and their configured names.
-    pub trusted: HashMap<NodeIdentity, String>,
+    pub trusted: HashMap<Identity, String>,
     pub role: Role,
     /// Socket to bind. `None` picks an ephemeral port on all interfaces.
     pub bind: Option<SocketAddr>,
@@ -167,31 +167,31 @@ pub struct NodeConfig {
     /// Trust exactly this TLS certificate (DER) for relays, whatever its
     /// name. Overrides `extra_roots`.
     pub pinned_relay_cert: Option<Vec<u8>>,
-    /// Find and announce peers on the LAN with mDNS.
+    /// Find and announce members on the LAN with mDNS.
     pub mdns: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct Node {
+pub struct Transport {
     endpoint: Endpoint,
     secret: Arc<SecretIdentity>,
-    trusted: Arc<HashMap<NodeIdentity, String>>,
+    trusted: Arc<HashMap<Identity, String>>,
     /// Relays to include when dialing; lighthouses that failed their
     /// identity check are removed.
     relays: Arc<RwLock<Vec<RelayUrl>>>,
     /// Signalled when the set of network interfaces changed.
     network_changed: Arc<tokio::sync::Notify>,
     /// What each member said it runs, in either direction.
-    versions: Arc<RwLock<HashMap<NodeIdentity, crate::PeerVersion>>>,
+    versions: Arc<RwLock<HashMap<Identity, crate::MemberVersion>>>,
     /// The live connection to each member. One connection serves both
     /// directions, whichever side opened it; the newest one wins.
-    live: Arc<RwLock<HashMap<NodeIdentity, PeerConn>>>,
-    /// Starts serving requests on a connection; set by [`Node::serve`].
+    live: Arc<RwLock<HashMap<Identity, MemberConn>>>,
+    /// Starts serving requests on a connection; set by [`Transport::serve`].
     serve_on: Arc<std::sync::OnceLock<ServeOn>>,
     /// Machines that are not members but were noticed.
     unknown: Arc<crate::unknown::UnknownList>,
     /// Members already reported as turned away, to say it once.
-    turned_away: Arc<std::sync::Mutex<std::collections::HashSet<NodeIdentity>>>,
+    turned_away: Arc<std::sync::Mutex<std::collections::HashSet<Identity>>>,
     /// What this machine calls itself in hellos.
     name: Arc<RwLock<Option<String>>>,
     /// Connections to lighthouses coming and going, for whoever takes them.
@@ -207,8 +207,8 @@ fn parse_relay(url: &str) -> Result<RelayUrl, NetError> {
         .map_err(|e| NetError::Bind(format!("bad lighthouse URL {url}: {e}")))
 }
 
-impl Node {
-    pub async fn bind(config: NodeConfig) -> Result<Self, NetError> {
+impl Transport {
+    pub async fn bind(config: TransportConfig) -> Result<Self, NetError> {
         let bind_err = |e: &dyn std::fmt::Display| NetError::Bind(e.to_string());
 
         let mut urls = Vec::new();
@@ -246,8 +246,8 @@ impl Node {
             builder = builder.ca_tls_config(CaTlsConfig::embedded().with_extra_roots(roots));
         }
         builder = match config.role {
-            Role::Client => builder,
-            Role::Peer => builder.alpns(vec![ALPN.to_vec()]),
+            Role::Outbound => builder,
+            Role::Member => builder.alpns(vec![ALPN.to_vec()]),
             Role::Lighthouse => builder.alpns(vec![ALPN_LIGHTHOUSE.to_vec()]),
         };
         if let Some(addr) = config.bind {
@@ -353,7 +353,7 @@ impl Node {
     /// The live connection to `member`, if there is one, whichever side
     /// opened it.
     #[must_use]
-    pub fn existing(&self, member: &NodeIdentity) -> Option<PeerConn> {
+    pub fn existing(&self, member: &Identity) -> Option<MemberConn> {
         self.live
             .read()
             .ok()?
@@ -363,11 +363,11 @@ impl Node {
     }
 
     /// Answer requests with `handler`, on connections members open to this
-    /// node and on the ones it opens itself. Call before the first
-    /// [`Node::connect`]; [`Node::serve`] then accepts connections.
+    /// member and on the ones it opens itself. Call before the first
+    /// [`Transport::connect`]; [`Transport::serve`] then accepts connections.
     pub fn set_handler<H: Handler>(&self, handler: Arc<H>) {
-        let serve = ServeOn(Arc::new(move |conn, peer| {
-            tokio::spawn(rpc::serve_connection(conn, peer, handler.clone()));
+        let serve = ServeOn(Arc::new(move |conn, member| {
+            tokio::spawn(rpc::serve_connection(conn, member, handler.clone()));
         }));
         let _ = self.serve_on.set(serve);
     }
@@ -401,7 +401,7 @@ impl Node {
     /// What a member said it runs the last time it said hello, whether
     /// it could then be worked with or not.
     #[must_use]
-    pub fn peer_version(&self, member: &NodeIdentity) -> Option<crate::PeerVersion> {
+    pub fn member_version(&self, member: &Identity) -> Option<crate::MemberVersion> {
         self.versions.read().ok()?.get(member).cloned()
     }
 
@@ -411,14 +411,14 @@ impl Node {
         self.network_changed.notified().await;
     }
 
-    /// Addresses this node is reachable on (for tests and status).
+    /// Addresses this member is reachable on (for tests and status).
     #[must_use]
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.endpoint.bound_sockets()
     }
 
     #[must_use]
-    pub fn identity(&self) -> NodeIdentity {
+    pub fn identity(&self) -> Identity {
         self.secret.identity()
     }
 
@@ -483,7 +483,7 @@ impl Node {
         self.endpoint.addr().ip_addrs().copied().collect()
     }
 
-    /// Start or stop dialing peers through the lighthouse at `url`.
+    /// Start or stop dialing members through the lighthouse at `url`.
     pub fn set_relay_trusted(&self, url: &str, trusted: bool) {
         let (Ok(url), Ok(mut relays)) = (parse_relay(url), self.relays.write()) else {
             return;
@@ -494,25 +494,25 @@ impl Node {
         }
     }
 
-    /// Connect to a trusted peer and run the hybrid handshake.
+    /// Connect to a trusted member and run the hybrid handshake.
     ///
     /// `addrs` are known direct addresses; mDNS is used in addition when
     /// configured, and lighthouse relays when `use_relay` is set.
     pub async fn connect(
         &self,
-        peer: &NodeIdentity,
+        member: &Identity,
         addrs: &[SocketAddr],
         use_relay: bool,
-    ) -> Result<PeerConn, NetError> {
-        if !self.trusted.contains_key(peer) {
+    ) -> Result<MemberConn, NetError> {
+        if !self.trusted.contains_key(member) {
             return Err(NetError::Untrusted);
         }
-        // A connection the member opened to this node serves as well.
-        if let Some(conn) = self.existing(peer) {
+        // A connection the member opened to this member serves as well.
+        if let Some(conn) = self.existing(member) {
             return Ok(conn);
         }
-        let id =
-            EndpointId::from_bytes(&peer.ed25519).map_err(|e| NetError::Connect(e.to_string()))?;
+        let id = EndpointId::from_bytes(&member.ed25519)
+            .map_err(|e| NetError::Connect(e.to_string()))?;
         let mut addr = EndpointAddr::new(id);
         for a in addrs {
             addr = addr.with_ip_addr(*a);
@@ -523,7 +523,7 @@ impl Node {
             }
         }
 
-        let name = self.trusted.get(peer).cloned().unwrap_or_default();
+        let name = self.trusted.get(member).cloned().unwrap_or_default();
         debug!(
             member = %name,
             known_addresses = addrs.len(),
@@ -546,10 +546,10 @@ impl Node {
         .await;
         // The member dialed is the one that answered: its transport key is
         // checked by the connection itself.
-        remember_version(&self.versions, *peer, &outcome);
+        remember_version(&self.versions, *member, &outcome);
         match outcome {
-            Ok(auth) if auth.identity == *peer => {
-                let conn = PeerConn {
+            Ok(auth) if auth.identity == *member => {
+                let conn = MemberConn {
                     conn,
                     identity: auth.identity,
                     software: auth.software,
@@ -557,23 +557,36 @@ impl Node {
                 info!(member = %name, path = %describe_path(conn.path().as_ref()), "connected");
                 tokio::spawn(report_path_changes(conn.clone(), name));
                 if let Ok(mut live) = self.live.write() {
-                    live.insert(*peer, conn.clone());
+                    live.insert(*member, conn.clone());
                 }
                 // The member may ask over this connection too.
                 if let Some(serve) = self.serve_on.get() {
-                    (serve.0)(conn.conn.clone(), *peer);
+                    (serve.0)(conn.conn.clone(), *member);
                 }
                 Ok(conn)
             }
             Ok(_) => {
                 conn.close(1u32.into(), b"wrong identity");
                 Err(NetError::Handshake(
-                    "peer authenticated as a different identity".into(),
+                    "member authenticated as a different identity".into(),
                 ))
             }
             Err(e) => {
+                // The other side hung up on the hello without answering.
+                // It says "rejected" for a machine it does not list and,
+                // in versions before 1.8, also for a protocol it does not
+                // speak; from here the two cannot be told apart.
+                let refused = matches!(
+                    conn.close_reason(),
+                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                        if &close.reason[..] == b"rejected"
+                );
                 conn.close(1u32.into(), b"handshake failed");
-                Err(e)
+                Err(if refused && !matches!(e, NetError::Incompatible { .. }) {
+                    NetError::Refused
+                } else {
+                    e
+                })
             }
         }
     }
@@ -618,25 +631,25 @@ impl Node {
                     remember_version(&versions, *id, &outcome);
                 }
                 match outcome {
-                    Ok(peer) => {
-                        let name = trusted.get(&peer.identity).cloned().unwrap_or_default();
+                    Ok(member) => {
+                        let name = trusted.get(&member.identity).cloned().unwrap_or_default();
                         if let Ok(mut told) = turned_away.lock() {
-                            told.remove(&peer.identity);
+                            told.remove(&member.identity);
                         }
                         info!(member = %name, "member connected to this one");
-                        // This node asks the member over the same connection.
+                        // This member asks the member over the same connection.
                         if let Ok(mut live) = live.write() {
                             live.insert(
-                                peer.identity,
-                                PeerConn {
+                                member.identity,
+                                MemberConn {
                                     conn: conn.clone(),
-                                    identity: peer.identity,
-                                    software: peer.software.clone(),
+                                    identity: member.identity,
+                                    software: member.software.clone(),
                                 },
                             );
                         }
-                        handler.connected(peer.identity).await;
-                        rpc::serve_connection(conn, peer.identity, handler).await;
+                        handler.connected(member.identity).await;
+                        rpc::serve_connection(conn, member.identity, handler).await;
                     }
                     // Anyone can reach the socket; strangers are routine.
                     Err(NetError::Untrusted) => {
@@ -648,7 +661,7 @@ impl Node {
                         name,
                         software,
                     }) => {
-                        let path = PeerConn {
+                        let path = MemberConn {
                             conn: conn.clone(),
                             identity,
                             software: None,
@@ -696,7 +709,7 @@ impl Node {
                         conn.close(1u32.into(), b"incompatible");
                     }
                     Err(e) => {
-                        warn!(error = %e, "a known node failed to authenticate");
+                        warn!(error = %e, "a member failed to authenticate");
                         conn.close(1u32.into(), b"rejected");
                     }
                 }
@@ -728,7 +741,7 @@ impl Node {
     pub async fn verify_lighthouse(
         &self,
         url: &str,
-        pinned: &NodeIdentity,
+        pinned: &Identity,
     ) -> Result<Option<String>, NetError> {
         let id = EndpointId::from_bytes(&pinned.ed25519)
             .map_err(|e| NetError::Connect(e.to_string()))?;
@@ -752,17 +765,17 @@ impl Node {
 
 /// Keep what a hello told us about the other side's version.
 fn remember_version(
-    versions: &RwLock<HashMap<NodeIdentity, crate::PeerVersion>>,
-    member: NodeIdentity,
+    versions: &RwLock<HashMap<Identity, crate::MemberVersion>>,
+    member: Identity,
     outcome: &Result<handshake::Authenticated, NetError>,
 ) {
     let said = match outcome {
-        Ok(auth) => crate::PeerVersion {
+        Ok(auth) => crate::MemberVersion {
             name: auth.name.clone(),
             software: auth.software.clone(),
             protocol: auth.protocol,
         },
-        Err(NetError::Incompatible { software, protocol }) => crate::PeerVersion {
+        Err(NetError::Incompatible { software, protocol }) => crate::MemberVersion {
             name: None,
             software: software.clone(),
             protocol: *protocol,
@@ -787,7 +800,7 @@ fn describe_path(path: Option<&PathInfo>) -> String {
 /// Say when a connection changes between the relay and a direct path. A
 /// connection through a lighthouse usually becomes direct within seconds;
 /// if it never does, something blocks UDP between the two members.
-async fn report_path_changes(conn: PeerConn, name: String) {
+async fn report_path_changes(conn: MemberConn, name: String) {
     let mut last = conn.path().map(|p| p.direct);
     let mut checks = 0u32;
     while conn.is_alive() {
@@ -844,7 +857,7 @@ async fn watch_network(
 /// Say which members are found on the local network, and when they go.
 async fn report_local_discoveries(
     mut events: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>,
-    trusted: HashMap<NodeIdentity, String>,
+    trusted: HashMap<Identity, String>,
     unknown: Arc<crate::unknown::UnknownList>,
 ) {
     use crate::lan::LanEvent;
@@ -877,7 +890,7 @@ async fn report_local_discoveries(
                         // its transport key is a compadrix machine.
                         let claimed = identity
                             .as_deref()
-                            .and_then(|text| text.parse::<NodeIdentity>().ok())
+                            .and_then(|text| text.parse::<Identity>().ok())
                             .filter(|claimed| claimed.ed25519 == *id.as_bytes());
                         let Some(claimed) = claimed else { continue };
                         let at = crate::unknown::now();
@@ -918,17 +931,17 @@ async fn report_local_discoveries(
     }
 }
 
-/// An authenticated connection to a peer.
+/// An authenticated connection to a member.
 #[derive(Debug, Clone)]
-pub struct PeerConn {
+pub struct MemberConn {
     conn: Connection,
-    identity: NodeIdentity,
+    identity: Identity,
     software: Option<String>,
 }
 
-impl PeerConn {
+impl MemberConn {
     #[must_use]
-    pub const fn identity(&self) -> NodeIdentity {
+    pub const fn identity(&self) -> Identity {
         self.identity
     }
 
@@ -956,7 +969,7 @@ impl PeerConn {
         })
     }
 
-    /// Ask the peer what it offers. The announcements are **unverified**:
+    /// Ask the member what it offers. The announcements are **unverified**:
     /// check each with [`crate::verify_announcement`].
     pub async fn announcements(&self) -> Result<Vec<Announcement>, NetError> {
         let run = async {
@@ -974,7 +987,7 @@ impl PeerConn {
             .map_err(|_| NetError::Timeout("announcements"))?
     }
 
-    /// Tell the peer that this member's list of published builds changed.
+    /// Tell the member that this member's list of published builds changed.
     pub async fn notify(&self) -> Result<(), NetError> {
         let run = async {
             let (mut send, mut recv) = self
@@ -992,7 +1005,7 @@ impl PeerConn {
     }
 
     /// Open a NAR. Returns the decompressed stream, capped at the size the
-    /// peer announced, or `None` if the peer does not publish `hash`.
+    /// member announced, or `None` if the member does not publish `hash`.
     pub async fn nar(&self, hash: StoreHash) -> Result<Option<(u64, NarReader)>, NetError> {
         let run = async {
             let (mut send, mut recv) = self

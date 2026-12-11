@@ -1,4 +1,4 @@
-//! A node's long-term hybrid signing identity.
+//! A member's long-term hybrid signing identity.
 
 use std::{
     fmt, fs,
@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use compadrix_core::{NodeIdentity, wire::HybridSignature};
+use compadrix_core::{Identity, wire::HybridSignature};
 use ed25519_dalek::Signer as _;
 use hkdf::Hkdf;
 use ml_dsa::{
@@ -38,14 +38,14 @@ pub enum VerifyError {
     MlDsa87,
 }
 
-/// The secret half of a node identity. Everything is derived from a
+/// The secret half of a member identity. Everything is derived from a
 /// 32-byte master seed, which is the only thing stored on disk.
 pub struct SecretIdentity {
     master: Zeroizing<[u8; 32]>,
     ed25519: ed25519_dalek::SigningKey,
     mldsa87: Box<MlDsaSigningKey<MlDsa87>>,
     mldsa87_public: Vec<u8>,
-    identity: NodeIdentity,
+    identity: Identity,
 }
 
 impl fmt::Debug for SecretIdentity {
@@ -87,7 +87,7 @@ impl SecretIdentity {
             &(*derive(&master, MLDSA_LABEL)).into(),
         ));
         let mldsa87_public = mldsa87.verifying_key().encode().to_vec();
-        let identity = NodeIdentity {
+        let identity = Identity {
             ed25519: ed25519.verifying_key().to_bytes(),
             pq_hash: pq_fingerprint(&mldsa87_public),
         };
@@ -135,7 +135,7 @@ impl SecretIdentity {
     }
 
     #[must_use]
-    pub const fn identity(&self) -> NodeIdentity {
+    pub const fn identity(&self) -> Identity {
         self.identity
     }
 
@@ -162,9 +162,9 @@ impl SecretIdentity {
 }
 
 /// Verify a hybrid signature against a pinned identity. The full ML-DSA-87
-/// public key is supplied by the peer and checked against the fingerprint.
+/// public key is supplied by the member and checked against the fingerprint.
 pub fn verify(
-    identity: &NodeIdentity,
+    identity: &Identity,
     mldsa87_public: &[u8],
     domain: &str,
     msg: &[u8],

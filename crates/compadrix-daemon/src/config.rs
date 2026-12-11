@@ -2,16 +2,16 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
-use compadrix_core::NodeIdentity;
+use compadrix_core::Identity;
 use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// A node: fetches builds, re-shares what it holds, and publishes its own
+    /// A member: fetches builds, re-shares what it holds, and publishes its own
     /// builds of the packages named in `publish`.
     Member,
-    /// Relay / hole-punch coordinator. Knows nothing about nodes.
+    /// Relay / hole-punch coordinator. Knows nothing about members.
     Lighthouse,
 }
 
@@ -23,16 +23,16 @@ pub struct Config {
     /// Local substituter address.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// UDP socket for peer traffic.
+    /// UDP socket for member traffic.
     #[serde(default)]
     pub bind: Option<SocketAddr>,
-    /// The other members this one trusts, by name. (`nodes` is the old name
+    /// The other members this one trusts, by name. (`members` is the old name
     /// of this key and is still read.)
     #[serde(default, alias = "nodes")]
     pub members: BTreeMap<String, MemberEntry>,
     #[serde(default)]
     pub lighthouses: BTreeMap<String, LighthouseEntry>,
-    /// Package name patterns this node publishes (`*` is a wildcard).
+    /// Package name patterns this member publishes (`*` is a wildcard).
     #[serde(default)]
     pub publish: Vec<String>,
     /// Paths signed by a key with one of these names are available upstream
@@ -59,6 +59,10 @@ pub struct Config {
     /// Package name patterns to copy. Empty: everything accepted.
     #[serde(default)]
     pub replicate_only: Vec<String>,
+    /// Days to keep copies of a member's builds after it was last seen.
+    /// `None` keeps them for as long as the member lists them.
+    #[serde(default = "default_keep_copies_days")]
+    pub keep_copies_days: Option<u64>,
     /// When to keep running although idle.
     #[serde(default)]
     pub stay_awake: crate::power::StayAwake,
@@ -82,7 +86,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct MemberEntry {
     #[serde(deserialize_with = "identity_from_str")]
-    pub key: NodeIdentity,
+    pub key: Identity,
     /// Package name patterns accepted when built and signed by this member
     /// (`*` is a wildcard). Empty: its builds are not accepted.
     #[serde(default)]
@@ -97,9 +101,9 @@ pub struct MemberEntry {
 pub struct LighthouseEntry {
     pub url: String,
     /// Pinned identity of the lighthouse. When set, the lighthouse must
-    /// prove it before peers are dialed through it.
+    /// prove it before members are dialed through it.
     #[serde(default, deserialize_with = "optional_identity_from_str")]
-    pub key: Option<NodeIdentity>,
+    pub key: Option<Identity>,
     /// File holding the shared access token, if the lighthouse requires one.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
@@ -116,10 +120,10 @@ pub struct LighthouseConfig {
     pub http_bind: SocketAddr,
     #[serde(default)]
     pub tls: Option<LighthouseTls>,
-    /// Per-client relay rate limit in bytes per second.
+    /// Relay rate limit per member in bytes per second.
     #[serde(default)]
     pub rate_limit_bytes_per_sec: Option<u32>,
-    /// Require this shared token (read from the file) from every client.
+    /// Require this shared token (read from the file) from every member.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
     /// Bytes each source address may move per UTC day, both directions.
@@ -142,7 +146,7 @@ pub struct LighthouseTls {
     pub quic_bind: SocketAddr,
 }
 
-fn identity_from_str<'de, D: Deserializer<'de>>(d: D) -> Result<NodeIdentity, D::Error> {
+fn identity_from_str<'de, D: Deserializer<'de>>(d: D) -> Result<Identity, D::Error> {
     String::deserialize(d)?
         .parse()
         .map_err(serde::de::Error::custom)
@@ -150,7 +154,7 @@ fn identity_from_str<'de, D: Deserializer<'de>>(d: D) -> Result<NodeIdentity, D:
 
 fn optional_identity_from_str<'de, D: Deserializer<'de>>(
     d: D,
-) -> Result<Option<NodeIdentity>, D::Error> {
+) -> Result<Option<Identity>, D::Error> {
     Option::<String>::deserialize(d)?
         .map(|s| s.parse().map_err(serde::de::Error::custom))
         .transpose()
@@ -177,6 +181,9 @@ fn default_upstream_keys() -> Vec<String> {
 }
 const fn default_true() -> bool {
     true
+}
+fn default_keep_copies_days() -> Option<u64> {
+    Some(30)
 }
 fn default_lighthouse_http() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 80))
@@ -220,7 +227,7 @@ mod tests {
 
     #[test]
     fn parses_minimal_and_rejects_unknown() {
-        let id = NodeIdentity {
+        let id = Identity {
             ed25519: [1; 32],
             pq_hash: [2; 32],
         };

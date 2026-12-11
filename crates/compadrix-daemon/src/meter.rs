@@ -1,6 +1,6 @@
 //! A metering TCP proxy in front of the lighthouse's relay.
 //!
-//! The relay itself only offers a per-client rate limit. This proxy adds
+//! The relay itself only offers a rate limit per member. This proxy adds
 //! what a publicly reachable lighthouse needs to stay cheap: a cap on
 //! concurrent connections and a daily byte quota, both per source address.
 //! It forwards opaque bytes (TLS passes through untouched).
@@ -159,37 +159,37 @@ async fn pump(
     let _ = to.shutdown().await;
 }
 
-async fn forward(client: TcpStream, upstream: SocketAddr, meter: Arc<Meter>, source: Source) {
+async fn forward(inbound: TcpStream, upstream: SocketAddr, meter: Arc<Meter>, source: Source) {
     let Ok(server) = TcpStream::connect(upstream).await else {
         warn!(%upstream, "the relay is not answering on its internal address");
         return;
     };
-    let _ = client.set_nodelay(true);
+    let _ = inbound.set_nodelay(true);
     let _ = server.set_nodelay(true);
-    let (client_read, client_write) = client.into_split();
+    let (inbound_read, inbound_write) = inbound.into_split();
     let (server_read, server_write) = server.into_split();
     // When either direction ends (or runs out of quota), drop both.
     tokio::select! {
-        () = pump(client_read, server_write, &meter, source) => {}
-        () = pump(server_read, client_write, &meter, source) => {}
+        () = pump(inbound_read, server_write, &meter, source) => {}
+        () = pump(server_read, inbound_write, &meter, source) => {}
     }
 }
 
 /// Accept on `listener` and forward to `upstream` until cancelled.
 pub async fn serve(listener: TcpListener, upstream: SocketAddr, meter: Arc<Meter>) {
     loop {
-        let Ok((client, peer)) = listener.accept().await else {
+        let Ok((inbound, member)) = listener.accept().await else {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };
-        let source = Source::from(peer.ip());
+        let source = Source::from(member.ip());
         if !meter.admit(source, today()) {
-            debug!(%peer, "refused a connection: source is over its quota or connection limit");
+            debug!(%member, "refused a connection: source is over its quota or connection limit");
             continue;
         }
         let meter = meter.clone();
         tokio::spawn(async move {
-            forward(client, upstream, meter.clone(), source).await;
+            forward(inbound, upstream, meter.clone(), source).await;
             meter.release(source);
         });
     }

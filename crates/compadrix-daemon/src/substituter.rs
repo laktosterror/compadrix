@@ -20,12 +20,12 @@ use tracing::{debug, info, warn};
 use crate::{
     activity::{Activity, Guarded},
     lighthouse::Lighthouse,
-    peers::Peers,
+    members::Members,
     power::{StayAwake, on_battery},
-    publisher::{Root, matching_pattern},
+    publishing::{Root, matching_pattern},
 };
 
-/// The published builds, for status: read on demand from the publisher.
+/// The published builds, for status: read on demand from what this member publishes.
 pub type PublishedFn = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
 /// Lists the copies of other members' builds held here.
 pub type CopiesFn = Arc<
@@ -35,7 +35,7 @@ pub type CopiesFn = Arc<
 >;
 
 pub struct App {
-    pub peers: Arc<Peers>,
+    pub members: Arc<Members>,
     pub nix_key: NixKey,
     pub activity: Activity,
     pub identity: String,
@@ -44,7 +44,7 @@ pub struct App {
     pub stay_awake: StayAwake,
     pub idle_timeout_secs: Option<u64>,
     pub power_supplies: PathBuf,
-    /// The socket peers connect to.
+    /// The socket members connect to.
     pub bind: Option<SocketAddr>,
     /// Package names published automatically (`publish`).
     pub publish: Vec<String>,
@@ -123,10 +123,10 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
     let _guard = app.activity.guard();
     let live = query.is_some_and(|q| q.split('&').any(|p| p == "live" || p.starts_with("live=")));
     let status = if live {
-        app.peers.refresh_in_background();
-        app.peers.status_now()
+        app.members.refresh_in_background();
+        app.members.status_now()
     } else {
-        app.peers.status().await
+        app.members.status().await
     };
     let roots = (app.published)();
     let copies = (app.copies)().await;
@@ -144,14 +144,15 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
         },
         "network": {
             "peer_port": app.bind.map(|b| b.port()),
-            "addresses": app.peers.addresses(),
+            "addresses": app.members.addresses(),
         },
-        "reach": app.peers.reach(),
-        "unknown": app.peers.unknown(),
+        "reach": app.members.reach(),
+        "unknown": app.members.unknown(),
         "publishing": {
             "names": app.publish,
             "builds": roots.len(),
             "by_name": published_by_name(&roots, &app.publish),
+            "roots": roots.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
         },
         "members": status.members,
         "lighthouses": status.lighthouses,
@@ -174,7 +175,7 @@ async fn narinfo_handler(State(app): State<Arc<App>>, Path(file): Path<String>) 
     else {
         return not_found();
     };
-    let Some(entry) = app.peers.lookup(hash).await else {
+    let Some(entry) = app.members.lookup(hash).await else {
         // The common case: Nix asks every cache about every path it lacks.
         debug!(%hash, "Nix asked for a path no member offers");
         return not_found();
@@ -198,7 +199,7 @@ async fn nar(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response 
     else {
         return not_found();
     };
-    match app.peers.open_nar(hash).await {
+    match app.members.open_nar(hash).await {
         Ok(Some((size, reader))) => {
             let body = Body::from_stream(ReaderStream::new(Guarded::new(reader, guard)));
             (
@@ -212,7 +213,7 @@ async fn nar(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response 
         }
         Ok(None) => not_found(),
         Err(e) => {
-            warn!(%hash, error = %e, "could not fetch the path from any node");
+            warn!(%hash, error = %e, "could not fetch the path from any member");
             StatusCode::BAD_GATEWAY.into_response()
         }
     }

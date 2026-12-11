@@ -1,6 +1,6 @@
 [package]
 name = "compadrix-daemon"
-description = "The compadrix daemon: substituter, publisher and lighthouse"
+description = "The compadrix daemon: local cache, publishing and lighthouse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

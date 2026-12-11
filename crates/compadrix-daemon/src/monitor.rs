@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use compadrix_net::Node;
+use compadrix_net::Transport;
 use tracing::{info, warn};
 
 use crate::power::{StayAwake, on_battery};
@@ -42,7 +42,7 @@ pub fn is_public(addr: &SocketAddr) -> bool {
 
 #[derive(Debug)]
 pub struct Monitor {
-    pub node: Node,
+    pub transport: Transport,
     /// `(name, url)` of every configured lighthouse.
     pub lighthouses: Vec<(String, String)>,
     pub power_supplies: PathBuf,
@@ -74,7 +74,7 @@ impl Monitor {
 
             let mut any_connected = false;
             for ((name, url), (was, reported)) in self.lighthouses.iter().zip(relays.iter_mut()) {
-                let connected = self.node.relay_connected(url);
+                let connected = self.transport.relay_connected(url);
                 any_connected |= connected;
                 if connected && !*was {
                     info!(lighthouse = %name, "connected to lighthouse");
@@ -91,7 +91,7 @@ impl Monitor {
                 *was = connected;
             }
 
-            let now_public = self.node.direct_addrs().into_iter().find(is_public);
+            let now_public = self.transport.direct_addrs().into_iter().find(is_public);
             match (now_public, public) {
                 (Some(addr), previous) if previous != Some(addr) => {
                     info!(address = %addr, "public address discovered");

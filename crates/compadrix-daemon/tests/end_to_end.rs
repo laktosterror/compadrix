@@ -1,4 +1,4 @@
-//! A publisher daemon and a client daemon, in-process, over real QUIC and
+//! A builder daemon and a laptop daemon, in-process, over real QUIC and
 //! real HTTP on localhost.
 
 use std::{
@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-use compadrix_core::{NodeIdentity, StorePath};
+use compadrix_core::{Identity, StorePath};
 use compadrix_crypto::SecretIdentity;
-use compadrix_daemon::{IDENTITY_FILE, config::Config, publisher::HookReply, run};
+use compadrix_daemon::{IDENTITY_FILE, config::Config, publishing::HookReply, run};
 use compadrix_store::{MemoryStore, PathInfo};
 use data_encoding::BASE64;
 use tokio::{
@@ -39,7 +39,7 @@ impl Drop for TempDir {
     }
 }
 
-fn identity(dir: &Path) -> NodeIdentity {
+fn identity(dir: &Path) -> Identity {
     SecretIdentity::load_or_create(&dir.join(IDENTITY_FILE))
         .unwrap()
         .identity()
@@ -119,29 +119,29 @@ async fn hook(socket: &Path, paths: &[&str], force: bool) -> HookReply {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn publish_and_substitute() {
-    let pub_dir = TempDir::new("pub");
-    let cli_dir = TempDir::new("cli");
-    let (pub_id, cli_id) = (identity(&pub_dir.0), identity(&cli_dir.0));
-    let (pub_quic, cli_quic) = (free_udp(), free_udp());
-    let (pub_http, cli_http) = (free_tcp(), free_tcp());
+    let builder_dir = TempDir::new("pub");
+    let laptop_dir = TempDir::new("cli");
+    let (builder_id, laptop_id) = (identity(&builder_dir.0), identity(&laptop_dir.0));
+    let (builder_quic, laptop_quic) = (free_udp(), free_udp());
+    let (builder_http, laptop_http) = (free_tcp(), free_tcp());
 
     // One shared member list, exactly as the NixOS module would render it.
-    let nodes = serde_json::json!({
-        "desktop": { "key": pub_id.to_string(), "accept": ["myapp"], "addrs": [pub_quic] },
-        "laptop":  { "key": cli_id.to_string(), "addrs": [cli_quic] },
+    let members = serde_json::json!({
+        "desktop": { "key": builder_id.to_string(), "accept": ["myapp"], "addrs": [builder_quic] },
+        "laptop":  { "key": laptop_id.to_string(), "addrs": [laptop_quic] },
     });
-    let pub_cfg = Config::from_json(
+    let builder_cfg = Config::from_json(
         &serde_json::json!({
-            "mode": "member", "state_dir": pub_dir.0, "listen": pub_http, "bind": pub_quic,
-            "members": nodes, "publish": ["myapp"], "mdns": false,
+            "mode": "member", "state_dir": builder_dir.0, "listen": builder_http, "bind": builder_quic,
+            "members": members, "publish": ["myapp"], "mdns": false,
         })
         .to_string(),
     )
     .unwrap();
-    let cli_cfg = Config::from_json(
+    let laptop_cfg = Config::from_json(
         &serde_json::json!({
-            "mode": "member", "state_dir": cli_dir.0, "listen": cli_http, "bind": cli_quic,
-            "members": nodes, "mdns": false, "replicate": "always",
+            "mode": "member", "state_dir": laptop_dir.0, "listen": laptop_http, "bind": laptop_quic,
+            "members": members, "mdns": false, "replicate": "always",
         })
         .to_string(),
     )
@@ -158,12 +158,12 @@ async fn publish_and_substitute() {
     store.insert(info(OTHER, &[], &[]), b"private".to_vec());
 
     let cancel = CancellationToken::new();
-    let hook_socket = pub_cfg.hook_socket();
-    let pub_task = tokio::spawn(run(pub_cfg, store, cancel.clone()));
-    let cli_store = Arc::new(MemoryStore::new());
-    let cli_task = tokio::spawn(run(cli_cfg, cli_store.clone(), cancel.clone()));
-    wait_for(pub_http).await;
-    wait_for(cli_http).await;
+    let hook_socket = builder_cfg.hook_socket();
+    let builder_task = tokio::spawn(run(builder_cfg, store, cancel.clone()));
+    let laptop_store = Arc::new(MemoryStore::new());
+    let laptop_task = tokio::spawn(run(laptop_cfg, laptop_store.clone(), cancel.clone()));
+    wait_for(builder_http).await;
+    wait_for(laptop_http).await;
 
     let app: StorePath = APP.parse().unwrap();
 
@@ -181,21 +181,21 @@ async fn publish_and_substitute() {
     let wanted: std::collections::HashSet<StorePath> =
         [APP].iter().map(|p| p.parse().unwrap()).collect();
     for _ in 0..100 {
-        if cli_store.replicated() == wanted {
+        if laptop_store.replicated() == wanted {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
-        cli_store.replicated(),
+        laptop_store.replicated(),
         wanted,
         "the laptop should copy the published build"
     );
 
-    // Poll: the client index is cached for a short while once fetched.
+    // Poll: the laptop index is cached for a short while once fetched.
     let mut narinfo = String::new();
     for _ in 0..80 {
-        let (status, body) = http_get(cli_http, &format!("/{}.narinfo", app.hash())).await;
+        let (status, body) = http_get(laptop_http, &format!("/{}.narinfo", app.hash())).await;
         if status == 200 {
             narinfo = String::from_utf8(body).unwrap();
             break;
@@ -209,9 +209,9 @@ async fn publish_and_substitute() {
     assert!(narinfo.contains("Compression: none\n"));
     assert!(narinfo.contains(&format!("NarSize: {}\n", app_nar.len())));
 
-    // The narinfo is signed by the client's local-only key, as advertised in
+    // The narinfo is signed by the laptop's local-only key, as advertised in
     // the nix.conf snippet it wrote.
-    let conf = std::fs::read_to_string(cli_dir.0.join("nix.conf")).unwrap();
+    let conf = std::fs::read_to_string(laptop_dir.0.join("nix.conf")).unwrap();
     let public = conf
         .trim()
         .strip_prefix("extra-trusted-public-keys = ")
@@ -241,31 +241,37 @@ async fn publish_and_substitute() {
         .unwrap();
 
     // The NAR arrives intact through QUIC + zstd + HTTP.
-    let (status, body) = http_get(cli_http, &format!("/nar/{}.nar", app.hash())).await;
+    let (status, body) = http_get(laptop_http, &format!("/nar/{}.nar", app.hash())).await;
     assert_eq!(status, 200);
     assert_eq!(body, app_nar);
 
     // Upstream and unpublished paths are not available.
     for path in [GLIBC, OTHER] {
         let hash = path.parse::<StorePath>().unwrap().hash();
-        assert_eq!(http_get(cli_http, &format!("/{hash}.narinfo")).await.0, 404);
-        assert_eq!(http_get(cli_http, &format!("/nar/{hash}.nar")).await.0, 404);
+        assert_eq!(
+            http_get(laptop_http, &format!("/{hash}.narinfo")).await.0,
+            404
+        );
+        assert_eq!(
+            http_get(laptop_http, &format!("/nar/{hash}.nar")).await.0,
+            404
+        );
     }
 
-    let (status, body) = http_get(cli_http, "/nix-cache-info").await;
+    let (status, body) = http_get(laptop_http, "/nix-cache-info").await;
     assert_eq!(status, 200);
     assert!(String::from_utf8(body).unwrap().contains("Priority: 50"));
 
     cancel.cancel();
-    pub_task.await.unwrap().unwrap();
-    cli_task.await.unwrap().unwrap();
+    builder_task.await.unwrap().unwrap();
+    laptop_task.await.unwrap().unwrap();
 
     // The manifest survives a restart.
-    assert!(pub_dir.0.join("manifest.bin").exists());
+    assert!(builder_dir.0.join("manifest.bin").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn client_exits_when_idle() {
+async fn laptop_exits_when_idle() {
     let dir = TempDir::new("idle");
     let http = free_tcp();
     let cfg = Config::from_json(
@@ -348,21 +354,25 @@ async fn stays_up_on_mains_and_exits_on_battery() {
         .unwrap();
 }
 
-/// The peer-to-peer part: a node that fetched a build serves it to another
-/// node after the publisher has gone away.
+/// The member-to-member part: a member that fetched a build serves it to another
+/// member after the builder has gone away.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_reshares_what_it_fetched() {
-    let (pub_dir, a_dir, b_dir) = (
+async fn a_member_reshares_what_it_fetched() {
+    let (builder_dir, a_dir, b_dir) = (
         TempDir::new("p2p-pub"),
         TempDir::new("p2p-a"),
         TempDir::new("p2p-b"),
     );
-    let (pub_id, a_id, b_id) = (identity(&pub_dir.0), identity(&a_dir.0), identity(&b_dir.0));
-    let (pub_quic, a_quic) = (free_udp(), free_udp());
-    let (pub_http, a_http, b_http) = (free_tcp(), free_tcp(), free_tcp());
+    let (builder_id, a_id, b_id) = (
+        identity(&builder_dir.0),
+        identity(&a_dir.0),
+        identity(&b_dir.0),
+    );
+    let (builder_quic, a_quic) = (free_udp(), free_udp());
+    let (builder_http, a_http, b_http) = (free_tcp(), free_tcp(), free_tcp());
 
-    let nodes = serde_json::json!({
-        "desktop": { "key": pub_id.to_string(), "accept": ["myapp"], "addrs": [pub_quic] },
+    let members = serde_json::json!({
+        "desktop": { "key": builder_id.to_string(), "accept": ["myapp"], "addrs": [builder_quic] },
         "laptop-a": { "key": a_id.to_string(), "addrs": [a_quic] },
         "laptop-b": { "key": b_id.to_string() },
     });
@@ -370,7 +380,7 @@ async fn a_node_reshares_what_it_fetched() {
         Config::from_json(
             &serde_json::json!({
                 "mode": mode, "state_dir": dir, "listen": http, "bind": quic,
-                "members": nodes, "publish": ["myapp"], "mdns": false,
+                "members": members, "publish": ["myapp"], "mdns": false,
                 "upstream_caches": [],
             })
             .to_string(),
@@ -379,21 +389,21 @@ async fn a_node_reshares_what_it_fetched() {
     };
 
     let nar: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
-    let pub_store = Arc::new(MemoryStore::new());
-    pub_store.insert(info(APP, &[], &[]), nar.clone());
+    let builder_store = Arc::new(MemoryStore::new());
+    builder_store.insert(info(APP, &[], &[]), nar.clone());
     let a_store = Arc::new(MemoryStore::new());
 
-    let pub_cfg = config("member", &pub_dir.0, pub_http, Some(pub_quic));
-    let hook_socket = pub_cfg.hook_socket();
-    let pub_cancel = CancellationToken::new();
+    let builder_cfg = config("member", &builder_dir.0, builder_http, Some(builder_quic));
+    let hook_socket = builder_cfg.hook_socket();
+    let builder_cancel = CancellationToken::new();
     let cancel = CancellationToken::new();
-    let pub_task = tokio::spawn(run(pub_cfg, pub_store, pub_cancel.clone()));
+    let builder_task = tokio::spawn(run(builder_cfg, builder_store, builder_cancel.clone()));
     let a_task = tokio::spawn(run(
         config("member", &a_dir.0, a_http, Some(a_quic)),
         a_store.clone(),
         cancel.clone(),
     ));
-    wait_for(pub_http).await;
+    wait_for(builder_http).await;
     wait_for(a_http).await;
     assert_eq!(hook(&hook_socket, &[APP], false).await.published, 1);
 
@@ -417,8 +427,8 @@ async fn a_node_reshares_what_it_fetched() {
     a_store.insert(info(APP, &[], &[]), nar.clone());
 
     // The desktop goes away.
-    pub_cancel.cancel();
-    pub_task.await.unwrap().unwrap();
+    builder_cancel.cancel();
+    builder_task.await.unwrap().unwrap();
 
     // Laptop B has never talked to the desktop. It gets the build from A,
     // still under the desktop's signature.
@@ -428,7 +438,16 @@ async fn a_node_reshares_what_it_fetched() {
         cancel.clone(),
     ));
     wait_for(b_http).await;
-    let (status, body) = http_get(b_http, &narinfo).await;
+    // A notices within a few seconds that it now holds the build, and B
+    // asks again once what it learned at startup is no longer fresh.
+    let (mut status, mut body) = (0, Vec::new());
+    for _ in 0..80 {
+        (status, body) = http_get(b_http, &narinfo).await;
+        if status == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     assert_eq!(status, 200, "B should learn of the build through A");
     assert!(
         String::from_utf8(body)
@@ -445,13 +464,13 @@ async fn a_node_reshares_what_it_fetched() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_copies_when_replication_is_off() {
-    let (pub_dir, cli_dir) = (TempDir::new("norep-pub"), TempDir::new("norep-cli"));
-    let (pub_id, cli_id) = (identity(&pub_dir.0), identity(&cli_dir.0));
-    let (pub_quic, cli_quic) = (free_udp(), free_udp());
-    let (pub_http, cli_http) = (free_tcp(), free_tcp());
+    let (builder_dir, laptop_dir) = (TempDir::new("norep-pub"), TempDir::new("norep-cli"));
+    let (builder_id, laptop_id) = (identity(&builder_dir.0), identity(&laptop_dir.0));
+    let (builder_quic, laptop_quic) = (free_udp(), free_udp());
+    let (builder_http, laptop_http) = (free_tcp(), free_tcp());
     let members = serde_json::json!({
-        "desktop": { "key": pub_id.to_string(), "accept": ["*"], "addrs": [pub_quic] },
-        "laptop":  { "key": cli_id.to_string(), "addrs": [cli_quic] },
+        "desktop": { "key": builder_id.to_string(), "accept": ["*"], "addrs": [builder_quic] },
+        "laptop":  { "key": laptop_id.to_string(), "addrs": [laptop_quic] },
     });
     let config = |dir: &Path, http: SocketAddr, quic: SocketAddr, replicate: &str| {
         Config::from_json(
@@ -464,41 +483,41 @@ async fn no_copies_when_replication_is_off() {
         )
         .unwrap()
     };
-    let pub_store = Arc::new(MemoryStore::new());
-    pub_store.insert(info(APP, &[], &[]), b"app".to_vec());
-    let cli_store = Arc::new(MemoryStore::new());
+    let builder_store = Arc::new(MemoryStore::new());
+    builder_store.insert(info(APP, &[], &[]), b"app".to_vec());
+    let laptop_store = Arc::new(MemoryStore::new());
 
-    let pub_cfg = config(&pub_dir.0, pub_http, pub_quic, "off");
-    let hook_socket = pub_cfg.hook_socket();
+    let builder_cfg = config(&builder_dir.0, builder_http, builder_quic, "off");
+    let hook_socket = builder_cfg.hook_socket();
     let cancel = CancellationToken::new();
-    let pub_task = tokio::spawn(run(pub_cfg, pub_store, cancel.clone()));
-    let cli_task = tokio::spawn(run(
-        config(&cli_dir.0, cli_http, cli_quic, "off"),
-        cli_store.clone(),
+    let builder_task = tokio::spawn(run(builder_cfg, builder_store, cancel.clone()));
+    let laptop_task = tokio::spawn(run(
+        config(&laptop_dir.0, laptop_http, laptop_quic, "off"),
+        laptop_store.clone(),
         cancel.clone(),
     ));
-    wait_for(pub_http).await;
-    wait_for(cli_http).await;
+    wait_for(builder_http).await;
+    wait_for(laptop_http).await;
 
     assert_eq!(hook(&hook_socket, &[APP], false).await.published, 1);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
-        cli_store.replicated().is_empty(),
+        laptop_store.replicated().is_empty(),
         "replicate = off must not copy"
     );
 
     // Fetching on demand still works.
     let app: StorePath = APP.parse().unwrap();
     assert_eq!(
-        http_get(cli_http, &format!("/{}.narinfo", app.hash()))
+        http_get(laptop_http, &format!("/{}.narinfo", app.hash()))
             .await
             .0,
         200
     );
 
     cancel.cancel();
-    pub_task.await.unwrap().unwrap();
-    cli_task.await.unwrap().unwrap();
+    builder_task.await.unwrap().unwrap();
+    laptop_task.await.unwrap().unwrap();
 }
 
 const OLD: &str = "/nix/store/1v3n8kdfxhrgn0rfy5g7rda17702pj4a-myapp-1.3";
@@ -514,7 +533,7 @@ async fn an_older_version_is_not_copied_when_a_newer_one_is_on_offer() {
         TempDir::new("ver-desk"),
         TempDir::new("ver-laptop"),
     ];
-    let ids: Vec<NodeIdentity> = dirs.iter().map(|d| identity(&d.0)).collect();
+    let ids: Vec<Identity> = dirs.iter().map(|d| identity(&d.0)).collect();
     let quic = [free_udp(), free_udp(), free_udp()];
     let http = [free_tcp(), free_tcp(), free_tcp()];
     let members = serde_json::json!({

@@ -70,23 +70,23 @@ pub enum NarHeader {
     NotFound,
 }
 
-/// ALPN on which a lighthouse proves its identity to nodes that pin its key.
+/// ALPN on which a lighthouse proves its identity to members that pin its key.
 pub const ALPN_LIGHTHOUSE: &[u8] = b"compadrix-lighthouse/0";
 pub const DOMAIN_LIGHTHOUSE: &str = "lighthouse";
 
-/// What a node tells a peer about one publisher's packages.
+/// What a member tells a member about one builder's packages.
 ///
-/// A node announces its own manifest (if it publishes) and re-announces the
-/// manifests of other publishers whose paths it holds. The manifest is
-/// signed by its publisher, so the node passing it on need not be trusted.
+/// A member announces its own manifest (if it publishes) and re-announces the
+/// manifests of other builders whose paths it holds. The manifest is
+/// signed by its builder, so the member passing it on need not be trusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Announcement {
-    /// The node that built and signed the manifest.
-    pub publisher: crate::NodeIdentity,
-    /// The publisher's encoded ML-DSA-87 public key.
+    /// The member that built and signed the manifest.
+    pub builder: crate::Identity,
+    /// The builder's encoded ML-DSA-87 public key.
     pub mldsa87_public: Vec<u8>,
     pub manifest: SignedManifest,
-    /// The manifest's paths the announcing node can serve right now.
+    /// The manifest's paths the announcing member can serve right now.
     /// Unsigned: a wrong claim only costs a failed download.
     pub have: Vec<StoreHash>,
 }
