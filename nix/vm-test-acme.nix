@@ -126,6 +126,12 @@ pkgs.testers.runNixOSTest {
         after = lighthouse.succeed("systemctl show -P MainPID compadrix-lighthouse.service").strip()
         assert after != before and after != "0", (before, after)
         member.wait_until_succeeds(served, timeout=60)
+        # The member noticed the lighthouse going away and had it prove its
+        # identity again, instead of trusting the proof from before.
+        member.wait_until_succeeds(
+            "test $(journalctl -u compadrix.service | grep -c 'lighthouse proved its identity') -ge 2",
+            timeout=120,
+        )
         retry(verified, timeout_seconds=120)
   '';
 }

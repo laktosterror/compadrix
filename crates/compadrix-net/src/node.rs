@@ -56,6 +56,43 @@ impl std::fmt::Debug for ServeOn {
     }
 }
 
+/// The connection to the relay at this URL was established (`true`) or
+/// lost (`false`).
+pub type RelayEvent = (String, bool);
+type RelayEvents = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RelayEvent>>>>;
+
+/// Report every change of the connections to the home relays as it
+/// happens. Looking now and then would miss a lighthouse that restarts
+/// quickly, and it has to prove its identity again after that.
+async fn watch_relays(endpoint: Endpoint, events: tokio::sync::mpsc::UnboundedSender<RelayEvent>) {
+    let mut status = endpoint.home_relay_status();
+    let mut connected: HashMap<String, bool> = HashMap::new();
+    loop {
+        let now: HashMap<String, bool> = status
+            .get()
+            .iter()
+            .map(|s| (s.url().to_string(), s.is_connected()))
+            .collect();
+        for (url, up) in &now {
+            if connected.get(url).copied().unwrap_or(false) != *up
+                && events.send((url.clone(), *up)).is_err()
+            {
+                return;
+            }
+        }
+        // A relay that is no longer listed is one that is not connected.
+        for (url, was) in &connected {
+            if *was && !now.contains_key(url) && events.send((url.clone(), false)).is_err() {
+                return;
+            }
+        }
+        connected = now;
+        if status.updated().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// What this endpoint found out about its own network by probing the
 /// lighthouses. `None` fields were not determined.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -157,6 +194,8 @@ pub struct Node {
     turned_away: Arc<std::sync::Mutex<std::collections::HashSet<NodeIdentity>>>,
     /// What this machine calls itself in hellos.
     name: Arc<RwLock<Option<String>>>,
+    /// Connections to lighthouses coming and going, for whoever takes them.
+    relay_events: RelayEvents,
     /// Whether members are looked for on the local network.
     mdns: bool,
     /// The protocol version said in hellos; only tests change it.
@@ -230,6 +269,11 @@ impl Node {
         let endpoint = builder.bind().await.map_err(|e| bind_err(&e))?;
         let network_changed = Arc::new(tokio::sync::Notify::new());
         let unknown = Arc::new(crate::unknown::UnknownList::default());
+        let (relay_tx, relay_rx) = tokio::sync::mpsc::unbounded_channel();
+        let relay_events: RelayEvents = Arc::new(std::sync::Mutex::new(Some(relay_rx)));
+        if !matches!(config.role, Role::Lighthouse) {
+            tokio::spawn(watch_relays(endpoint.clone(), relay_tx));
+        }
         let mut lookup = None;
         if let Some((mdns, events)) = mdns {
             tokio::spawn(report_local_discoveries(
@@ -260,6 +304,7 @@ impl Node {
             unknown,
             turned_away: Arc::default(),
             name: Arc::default(),
+            relay_events,
             mdns: mdns_on,
             protocol: Arc::new(std::sync::atomic::AtomicU16::new(
                 compadrix_core::wire::PROTOCOL_VERSION,
@@ -272,6 +317,13 @@ impl Node {
     pub fn speak_protocol(&self, version: u16) {
         self.protocol
             .store(version, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The stream of lighthouse connections coming and going. There is one;
+    /// the first caller gets it.
+    #[must_use]
+    pub fn relay_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<RelayEvent>> {
+        self.relay_events.lock().ok()?.take()
     }
 
     /// Machines that are not members but were noticed: they tried to

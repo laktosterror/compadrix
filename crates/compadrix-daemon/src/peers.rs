@@ -414,8 +414,29 @@ impl Peers {
         }
     }
 
-    /// Ask pinned lighthouses to prove their identity (once, with retries
-    /// for failures).
+    /// The connection to the lighthouse at `url` was lost. Whatever answers
+    /// there next has to prove itself again: it may have been restarted on
+    /// another version, or be another machine altogether.
+    pub async fn lighthouse_lost(&self, url: &str) {
+        let mut state = self.state.lock().await;
+        for (i, lighthouse) in self.lighthouses.iter().enumerate() {
+            let same = lighthouse.url.trim_end_matches('/') == url.trim_end_matches('/');
+            if same && state.proofs[i].0 == Proof::Verified {
+                state.proofs[i] = (Proof::Pending, None);
+                state.lighthouse_versions[i] = None;
+                self.node.set_relay_trusted(url, false);
+            }
+        }
+    }
+
+    /// Ask the lighthouses that have not proven themselves, now.
+    pub async fn recheck_lighthouses(&self) {
+        let mut state = self.state.lock().await;
+        self.check_lighthouses(&mut state).await;
+    }
+
+    /// Ask pinned lighthouses to prove their identity (once per connection
+    /// to them, with retries for failures).
     async fn check_lighthouses(&self, state: &mut State) {
         for (i, lighthouse) in self.lighthouses.iter().enumerate() {
             let Some(key) = &lighthouse.key else { continue };

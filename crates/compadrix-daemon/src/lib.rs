@@ -403,6 +403,23 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         }
     });
 
+    // A lighthouse proves its identity once per connection to it. When the
+    // connection is lost, the proof goes with it; when it is back, whatever
+    // answers there is asked again.
+    if let Some(mut relay_events) = node.relay_events() {
+        let proving = peers.clone();
+        tasks.spawn(async move {
+            while let Some((url, connected)) = relay_events.recv().await {
+                if connected {
+                    proving.recheck_lighthouses().await;
+                } else {
+                    proving.lighthouse_lost(&url).await;
+                }
+            }
+            std::future::pending().await
+        });
+    }
+
     // Write down who was noticed, when that changed.
     let noticing = node.clone();
     tasks.spawn(async move {

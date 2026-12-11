@@ -21,7 +21,9 @@ use compadrix_core::{
 use rustls::crypto::CryptoProvider;
 use tokio::io::AsyncRead;
 
-pub use node::{Node, NodeConfig, PathInfo, PeerConn, Reach, RelaySpec, RelayState, Role};
+pub use node::{
+    Node, NodeConfig, PathInfo, PeerConn, Reach, RelayEvent, RelaySpec, RelayState, Role,
+};
 pub use rpc::Handler;
 pub use unknown::Unknown;
 
