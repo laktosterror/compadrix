@@ -58,11 +58,11 @@ let
     current = self.nixosModules.default;
     "1.8.2" = release {
       tag = "v1.8.2";
-      hash = "sha256-izXOoBzvIRTAp+XFJQLpUHASPbRAqsASeE7wvpYamEA=";
+      hash = "sha256-jkcSXPCUR8d9f+HXjpPCznLEs/v265c0pl28txIyGLk=";
     };
     "1.7.1" = release {
       tag = "v1.7.1";
-      hash = "sha256-BEWv1Omq8nXY9tjxWu0RD2QIs6FFCsTB1M6cxxI2Qws=";
+      hash = "sha256-N9EN9bkQo2lvrkwso0SauJBANeDqtGp4RMUqso4oWgU=";
     };
   };
 
