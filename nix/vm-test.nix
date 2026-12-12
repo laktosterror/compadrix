@@ -56,6 +56,26 @@ let
       nix.settings.allowed-users = [ "root" ];
     };
 
+  # A package in two steps, as crane makes of a Rust program: the slow
+  # part, which depends only on the dependencies, and the last step, which
+  # changes with every commit.
+  engine = version: ''
+    let
+      deps = derivation {
+        name = "myapp-engine-deps-1.0";
+        system = builtins.currentSystem;
+        builder = "/bin/sh";
+        args = [ "-c" "echo the slow part > $out" ];
+      };
+    in
+    derivation {
+      name = "myapp-engine-${version}";
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "read slow < ${"$"}{deps}; echo $slow, then commit ${version} > $out" ];
+    }
+  '';
+
   build = name: ''
     derivation {
       name = "${name}";
@@ -100,6 +120,7 @@ pkgs.testers.runNixOSTest {
     environment.etc."myapp.nix".text = build "myapp-0.1.0";
     environment.etc."tools.nix".text = build "myapp-tools-0.1.0";
     environment.etc."other.nix".text = build "secret-project-1.0";
+    environment.etc."engine.nix".text = engine "1.0";
   };
 
   # Stays up (a VM has no battery) and re-shares what it fetched.
@@ -140,6 +161,8 @@ pkgs.testers.runNixOSTest {
       shared
       (identity "laptop")
     ];
+    # A commit further than the builder.
+    environment.etc."engine.nix".text = engine "1.1";
     services.compadrix = {
       stayAwake = "never";
       idleTimeout = 10;
@@ -227,6 +250,17 @@ pkgs.testers.runNixOSTest {
             timeout=60,
         )
 
+    with subtest("compadrix why says what makes two builds of one name differ"):
+        # The hub holds the builder's build as a copy and its own twin.
+        assert "The same build" in hub.succeed("compadrix why myapp")
+        told = hub.succeed(f"sudo -u nobody compadrix why {twin}")
+        assert "myapp-0.1.0 from builder" in told, told
+        assert f"here   {twin}" in told and f"there  {out}" in told, told
+        assert "Same inputs, different settings" in told, told
+        found = json.loads(hub.succeed(f"compadrix why --json {twin}"))["findings"]
+        assert [f["comparison"]["reason"] for f in found] == ["settings"], found
+        assert "no member offers" in hub.succeed("compadrix why nosuchthing")
+
     with subtest("any user may list what is published; only root may change it"):
         builder.succeed("sudo -u nobody compadrix published | grep -q myapp-0.1.0")
         refused = builder.fail("sudo -u nobody compadrix unpublish myapp 2>&1")
@@ -239,10 +273,23 @@ pkgs.testers.runNixOSTest {
         laptop.wait_for_unit("compadrix-init.service")
         laptop.fail(f"nix-store --realise {tools}")
 
+    with subtest("the slow part of a build is shared when the last step differs"):
+        engine = builder.succeed("nix-build /etc/engine.nix --no-out-link").strip()
+        builder.wait_until_succeeds("compadrix published | grep -q myapp-engine-deps-1.0", timeout=60)
+        builder.wait_until_succeeds("compadrix published | grep -q myapp-engine-1.0", timeout=60)
+        # The laptop is a commit further: its build is another one, and
+        # only the last step is made there.
+        newer = laptop.succeed("nix-build /etc/engine.nix --no-out-link 2>&1 | tee /dev/stderr | tail -n 1").strip()
+        assert newer != engine and newer.endswith("-myapp-engine-1.1"), newer
+        assert laptop.succeed(f"cat {newer}").strip() == "the slow part, then commit 1.1"
+        laptop.succeed("journalctl -u compadrix.service | grep -q 'fetching path=myapp-engine-deps-1.0'")
+        laptop.fail("journalctl -u compadrix.service | grep -q 'fetching path=myapp-engine-1'")
+        assert "not the same version" in laptop.succeed("compadrix why myapp-engine")
+
     with subtest("a published build outside the accept list is not fetched"):
         # The builder shares it explicitly, but nodes accept only myapp.
         builder.succeed(f"compadrix publish {other}")
-        hub.wait_until_succeeds("compadrix status --json | grep -q '\"publishes\": 2'", timeout=120)
+        hub.wait_until_succeeds("compadrix status --json | grep -q '\"publishes\": 4'", timeout=120)
         hub.fail(f"nix-store --realise {other}")
 
     with subtest("a node re-shares what it fetched once the builder is gone"):

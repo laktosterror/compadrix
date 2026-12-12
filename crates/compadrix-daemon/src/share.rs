@@ -83,6 +83,27 @@ impl<S: Store> Sharing<S> {
 }
 
 impl<S: Store> Handler for Sharing<S> {
+    async fn derivation(&self, hash: StoreHash, _from: Identity) -> Option<Vec<u8>> {
+        let _guard = self.activity.guard();
+        // Only what a build on offer here was made from, never any file.
+        let own = self.publishing.as_ref().map(|p| p.manifest());
+        let known = self.members.known();
+        let base = own
+            .iter()
+            .flat_map(|m| m.entries.iter())
+            .chain(known.values().flat_map(|k| k.manifest.entries.iter()))
+            .filter_map(|e| e.deriver.as_deref())
+            .filter_map(|d| d.rsplit('/').next())
+            .find(|base| {
+                base.ends_with(".drv")
+                    && StorePath::from_basename(base).is_ok_and(|p| p.hash() == hash)
+            })?
+            .to_owned();
+        tokio::fs::read(format!("{}/{base}", compadrix_core::store_path::STORE_DIR))
+            .await
+            .ok()
+    }
+
     async fn connected(&self, from: Identity) {
         self.members.member_arrived(from);
     }

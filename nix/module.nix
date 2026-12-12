@@ -364,6 +364,11 @@ in
       # Nix must build it here instead of giving up, which is what it does
       # by default when a substitute fails.
       nix.settings.fallback = lib.mkDefault true;
+      # Nix remembers for an hour that a cache did not have a build. A
+      # build a member publishes a few minutes after this machine asked
+      # would be compiled here all the same. A minute is long enough to
+      # keep one rebuild from asking twice.
+      nix.settings.narinfo-cache-negative-ttl = lib.mkDefault 60;
       # The daemon runs as its own user and asks Nix about store paths and
       # GC roots. On hosts that restrict `allowed-users` it must be let in;
       # `extra-` appends to that list instead of replacing it.

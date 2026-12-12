@@ -90,6 +90,20 @@ enum Command {
         #[arg(long, env = "COMPADRIX_HOOK_SOCKET", hide = true)]
         socket: Option<PathBuf>,
     },
+    /// Explain why this machine's build of a package differs from the one a
+    /// member offers, so that it was built here instead of fetched.
+    ///
+    /// Give a package name to compare what is in the store here, or a
+    /// derivation (`/nix/store/…-name.drv`) to check before building.
+    Why {
+        /// A package name, a store path or a derivation.
+        target: String,
+        #[arg(long, default_value = "127.0.0.1:37515")]
+        addr: SocketAddr,
+        /// Print the findings as JSON instead, for scripts.
+        #[arg(long)]
+        json: bool,
+    },
     /// List machines that are not members but were noticed: ones that
     /// tried to connect, and ones that announced themselves on the local
     /// network. Each comes with a line to paste into the configuration.
@@ -191,14 +205,19 @@ fn hook_reply(socket: Option<PathBuf>, op: &str, targets: &[String]) -> Result<H
 /// without waiting; otherwise it first asks the other members again, which
 /// can take seconds.
 fn fetch_status(addr: SocketAddr, live: bool) -> Result<serde_json::Value> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .with_context(|| format!("is the daemon running? cannot reach {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(if live { 5 } else { 30 })))?;
     let path = if live {
         "/compadrix/status?live"
     } else {
         "/compadrix/status"
     };
+    fetch(addr, path, if live { 5 } else { 30 })
+}
+
+/// Ask the daemon on its local port and read the JSON it answers with.
+fn fetch(addr: SocketAddr, path: &str, timeout_secs: u64) -> Result<serde_json::Value> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .with_context(|| format!("is the daemon running? cannot reach {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
     stream.write_all(
         format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
     )?;
@@ -532,6 +551,25 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Seen { addr, json } => seen(addr, json),
+        Command::Why { target, addr, json } => {
+            let encoded: String = target
+                .bytes()
+                .map(|b| match b {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'/' => {
+                        char::from(b).to_string()
+                    }
+                    other => format!("%{other:02X}"),
+                })
+                .collect();
+            let report = fetch(addr, &format!("/compadrix/why?{encoded}"), 60)
+                .map_err(|e| e.context("a daemon older than 1.9.3 cannot answer this"))?;
+            if json {
+                say(&serde_json::to_string_pretty(&report)?);
+            } else {
+                say(status::render_why(&report).trim_end());
+            }
+            Ok(())
+        }
         Command::Status { addr, json, live } => {
             use std::io::IsTerminal as _;
             if !live {

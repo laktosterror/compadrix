@@ -1259,6 +1259,153 @@ fn render_lighthouse(status: &Value, style: Style) -> (String, bool) {
     (out, ready)
 }
 
+/// What `compadrix why` prints: for each member's build of the package,
+/// how it compares with this machine's and what makes them differ.
+#[must_use]
+pub fn render_why(report: &Value) -> String {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    let mut out = String::new();
+    if let Some(note) = report.get("note").and_then(Value::as_str) {
+        let _ = writeln!(out, "{note}");
+    }
+    for finding in list_of(report, "findings") {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let theirs = text(finding, "theirs");
+        let name = theirs
+            .rsplit('/')
+            .next()
+            .and_then(|b| b.split_once('-'))
+            .map_or("", |(_, n)| n);
+        let _ = writeln!(out, "{name} from {}", text(finding, "member"));
+        let _ = writeln!(out, "  there  {theirs}");
+        if let Some(yours) = finding.get("yours").and_then(Value::as_str) {
+            let _ = writeln!(out, "  here   {yours}");
+        }
+        if text(finding, "state") == "same" {
+            let _ = writeln!(
+                out,
+                "\n  The same build: this machine can fetch it instead of building."
+            );
+            continue;
+        }
+        if let Some(note) = finding.get("note").and_then(Value::as_str) {
+            let _ = writeln!(out, "\n  {note}");
+        }
+        let Some(comparison) = finding.get("comparison") else {
+            continue;
+        };
+        let (headline, advice) = match text(comparison, "reason").as_str() {
+            "system" => ("They are built for different kinds of machine.", ""),
+            "nixpkgs" => (
+                "The two machines build it with a different nixpkgs.",
+                "If the package's flake follows each machine's nixpkgs, drop that line \
+                 (see \"Getting the same build on every machine\" in the README).",
+            ),
+            "source" => (
+                "They are built from different source: another commit of the package.",
+                "Update the package's input on the machine that is behind.",
+            ),
+            "settings" => (
+                "Same inputs, different settings: an override or an overlay on one machine.",
+                "",
+            ),
+            "inputs" => ("Some of what goes into the build differs.", ""),
+            _ => (
+                "The derivations do not differ in anything compared: the difference lies deeper.",
+                "",
+            ),
+        };
+        let _ = writeln!(out, "\n  {headline}");
+        let inputs = list_of(comparison, "inputs");
+        let versions = |v: &Value, key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let shown = |v: &[String]| {
+            let named: Vec<&str> = v
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if named.is_empty() {
+                "unversioned".to_owned()
+            } else {
+                named.join(", ")
+            }
+        };
+        // Inputs whose version differs say most; the rest are counted.
+        let mut lines = Vec::new();
+        let mut rebuilt = 0;
+        for input in inputs {
+            let (t, y) = (versions(input, "theirs"), versions(input, "yours"));
+            let name = text(input, "name");
+            if t.is_empty() {
+                lines.push((name, "only here".to_owned()));
+            } else if y.is_empty() {
+                lines.push((name, "only there".to_owned()));
+            } else if t == y {
+                if name == "source" || name.ends_with("-source") || name == "src" {
+                    lines.push((name, "differs".to_owned()));
+                } else {
+                    rebuilt += 1;
+                }
+            } else {
+                lines.push((name, format!("{} there, {} here", shown(&t), shown(&y))));
+            }
+        }
+        let width = lines
+            .iter()
+            .take(12)
+            .map(|(n, _)| n.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (name, what) in lines.iter().take(12) {
+            let _ = writeln!(out, "    {name:width$}  {what}");
+        }
+        if lines.len() > 12 {
+            let _ = writeln!(out, "    and {} more", lines.len() - 12);
+        }
+        if rebuilt > 0 {
+            let _ = writeln!(
+                out,
+                "    {rebuilt} input{} of the same version, built differently",
+                if rebuilt == 1 { "" } else { "s" }
+            );
+        }
+        for setting in list_of(comparison, "settings").iter().take(8) {
+            let side = |key: &str| {
+                setting
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map_or("not set".to_owned(), |v| format!("\"{v}\""))
+            };
+            let _ = writeln!(
+                out,
+                "    {}: {} there, {} here",
+                text(setting, "key"),
+                side("theirs"),
+                side("yours")
+            );
+        }
+        if !advice.is_empty() {
+            let _ = writeln!(out, "\n  {advice}");
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Nothing to compare.\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,5 +1844,44 @@ mod tests {
         let coloured = render(&healthy(), Style::new(true)).0;
         assert!(coloured.contains('\x1b'));
         assert_eq!(strip(&coloured), render(&healthy(), plain()).0);
+    }
+
+    #[test]
+    fn why_names_the_reason_and_the_inputs_that_differ() {
+        let report = serde_json::json!({
+            "target": "myapp",
+            "findings": [{
+                "member": "desktop",
+                "theirs": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-myapp-1.2",
+                "yours": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-myapp-1.2",
+                "state": "differs",
+                "comparison": {
+                    "reason": "nixpkgs",
+                    "inputs_compared": 3,
+                    "inputs": [
+                        {"name": "rustc", "theirs": ["1.80.0"], "yours": ["1.81.0"]},
+                        {"name": "stdenv-linux", "theirs": [""], "yours": [""]},
+                        {"name": "openssl", "theirs": ["3.0.1"], "yours": ["3.0.1"]},
+                    ],
+                    "settings": [],
+                },
+            }],
+        });
+        let text = render_why(&report);
+        assert!(text.starts_with("myapp-1.2 from desktop\n"), "{text}");
+        assert!(text.contains("  there  /nix/store/aaaa"));
+        assert!(text.contains("The two machines build it with a different nixpkgs."));
+        assert!(
+            text.contains("    rustc  1.80.0 there, 1.81.0 here"),
+            "{text}"
+        );
+        assert!(text.contains("2 inputs of the same version, built differently"));
+        assert!(text.contains("drop that line"));
+
+        let same = serde_json::json!({"findings": [{"member": "desktop",
+            "theirs": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-myapp-1.2", "state": "same"}]});
+        assert!(render_why(&same).contains("The same build"));
+        let none = serde_json::json!({"note": "no member offers a build named x that this machine accepts", "findings": []});
+        assert!(render_why(&none).starts_with("no member offers"));
     }
 }

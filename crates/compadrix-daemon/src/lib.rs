@@ -12,6 +12,7 @@ pub mod publishing;
 pub mod replicate;
 pub mod share;
 pub mod substituter;
+pub mod why;
 
 use std::{collections::HashMap, os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration};
 
@@ -420,7 +421,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
     let sharing = Arc::new(Sharing::new(
         publishing,
         members.clone(),
-        store,
+        store.clone(),
         activity.clone(),
         replicator,
     ));
@@ -496,6 +497,13 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         }
     });
 
+    let why: substituter::WhyFn = {
+        let (store, members) = (store.clone(), members.clone());
+        Arc::new(move |target: String| {
+            let (store, members) = (store.clone(), members.clone());
+            Box::pin(async move { why::explain(&*store, &members, &target).await })
+        })
+    };
     let app = Arc::new(App {
         members: members.clone(),
         nix_key,
@@ -510,6 +518,7 @@ pub async fn run<S: Store>(config: Config, store: Arc<S>, cancel: CancellationTo
         publish: config.publish.clone(),
         published,
         copies,
+        why,
     });
     info!(
         substituter = %listener.local_addr().map_or_else(|_| config.listen.to_string(), |a| a.to_string()),

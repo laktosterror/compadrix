@@ -336,7 +336,14 @@ connection instead of having to find a way to it themselves.
 Hello          { version, ML-DSA-87 public key, hybrid signature over the session }
 Announcements  -> [ { builder, builder key, signed manifest, have: [hash] } ]
 Nar            { hash } -> zstd byte stream
+Notify         -> nothing: "my list of builds changed"
+Derivation     { hash of the .drv path } -> the derivation file, or nothing
 ```
+
+`Derivation` exists since 1.9.3 and serves `compadrix why`. A member answers
+it only for derivations that builds it offers were made from. An older
+member does not know the request and closes the stream; nothing else is
+affected, so the protocol version is unchanged.
 
 Every hello ends with the sender's compadrix version. It is unsigned and
 only shown to the user.

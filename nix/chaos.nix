@@ -461,7 +461,7 @@ pkgs.testers.runNixOSTest {
               machine.succeed(f"for n in {names}; do compadrix unpublish $n || true; done")
           for name in ("c", "d"):
               members[name].wait_until_succeeds(
-                  "test \"$(ls /var/lib/compadrix/replicas/*/ 2>/dev/null | grep -c . || true)\" = 0",
+                  "test -z \"$(find /var/lib/compadrix/replicas -mindepth 2 2>/dev/null)\"",
                   timeout=240,
               )
       attempt("everything is withdrawn everywhere", withdraw_everything)

@@ -977,6 +977,22 @@ impl Members {
         self.me
     }
 
+    /// Ask `member` for the derivation one of its builds was made from.
+    pub async fn derivation(
+        &self,
+        member: &Identity,
+        hash: StoreHash,
+    ) -> Result<Option<Vec<u8>>, NetError> {
+        let Some(spec) = self.members.iter().find(|p| p.identity == *member) else {
+            return Ok(None);
+        };
+        let conn = {
+            let mut state = self.state.lock().await;
+            self.conn(&mut state, spec).await?
+        };
+        conn.derivation(hash).await
+    }
+
     /// Every configured member.
     #[must_use]
     pub fn member_identities(&self) -> Vec<Identity> {

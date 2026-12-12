@@ -28,6 +28,7 @@ pub const DOMAIN_MANIFEST: &str = "manifest";
 pub const MAX_HELLO_FRAME: usize = 16 * 1024;
 pub const MAX_REQUEST_FRAME: usize = 1024;
 pub const MAX_MANIFEST_FRAME: usize = 64 * 1024 * 1024;
+pub const MAX_DERIVATION_FRAME: usize = 4 * 1024 * 1024;
 
 /// An Ed25519 + ML-DSA-87 signature pair. Both must verify.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +56,11 @@ pub enum Request {
     /// "My list of published builds changed." A hint, so members that are
     /// up can fetch a copy right away. Reply: an empty frame.
     Notify,
+    /// The derivation a published build was made from, by the hash of its
+    /// `.drv` path, so a member can find out why its own build of the same
+    /// package differs. Reply: one `Option<Vec<u8>>` frame. Since 1.9.3; an
+    /// older member closes the stream instead.
+    Derivation { hash: StoreHash },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

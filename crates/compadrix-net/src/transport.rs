@@ -10,7 +10,10 @@ use std::{
 use async_compression::tokio::bufread::ZstdDecoder;
 use compadrix_core::{
     Identity, StoreHash,
-    wire::{ALPN, ALPN_LIGHTHOUSE, Announcement, MAX_MANIFEST_FRAME, NarHeader, Request},
+    wire::{
+        ALPN, ALPN_LIGHTHOUSE, Announcement, MAX_DERIVATION_FRAME, MAX_MANIFEST_FRAME, NarHeader,
+        Request,
+    },
 };
 use compadrix_crypto::SecretIdentity;
 use iroh::{
@@ -985,6 +988,25 @@ impl MemberConn {
         tokio::time::timeout(REQUEST_TIMEOUT, run)
             .await
             .map_err(|_| NetError::Timeout("announcements"))?
+    }
+
+    /// Ask the member for the derivation a build it offers was made from.
+    /// `None` when it does not have it. A member older than 1.9.3 does not
+    /// know the question and closes the stream, which reads as an error.
+    pub async fn derivation(&self, hash: StoreHash) -> Result<Option<Vec<u8>>, NetError> {
+        let run = async {
+            let (mut send, mut recv) = self
+                .conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::write(&mut send, &Request::Derivation { hash }).await?;
+            send.finish().map_err(|e| NetError::Stream(e.to_string()))?;
+            frame::read(&mut recv, MAX_DERIVATION_FRAME).await
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, run)
+            .await
+            .map_err(|_| NetError::Timeout("derivation"))?
     }
 
     /// Tell the member that this member's list of published builds changed.

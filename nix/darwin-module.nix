@@ -66,6 +66,9 @@ in
       };
 
       nix.settings.extra-substituters = [ "http://127.0.0.1:${toString cfg.port}" ];
+      # Nix remembers for an hour that a cache did not have a build; a
+      # build published a few minutes later would be compiled here anyway.
+      nix.settings.narinfo-cache-negative-ttl = lib.mkDefault 60;
       nix.extraOptions = ''
         !include ${stateDir}/nix.conf
       '';

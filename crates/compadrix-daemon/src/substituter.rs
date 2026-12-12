@@ -34,6 +34,13 @@ pub type CopiesFn = Arc<
         + Sync,
 >;
 
+/// Explains why a build here differs from what the members offer.
+pub type WhyFn = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn Future<Output = crate::why::Report> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct App {
     pub members: Arc<Members>,
     pub nix_key: NixKey,
@@ -50,6 +57,7 @@ pub struct App {
     pub publish: Vec<String>,
     pub published: PublishedFn,
     pub copies: CopiesFn,
+    pub why: WhyFn,
 }
 
 impl std::fmt::Debug for App {
@@ -65,6 +73,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/nix-cache-info", get(cache_info))
         .route("/compadrix/status", get(status))
+        .route("/compadrix/why", get(why))
         .route("/nar/{file}", get(nar))
         .route("/{file}", get(narinfo_handler))
         .with_state(app)
@@ -161,6 +170,36 @@ async fn status(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Respo
         "recent": crate::events::recent(),
     }))
     .into_response()
+}
+
+/// `?<target>`: a package name, a store path or a derivation.
+async fn why(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Response {
+    let _guard = app.activity.guard();
+    let target = percent_decode(&query.unwrap_or_default());
+    if target.is_empty() || target.len() > 512 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    Json((app.why)(target).await).into_response()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        if let Some(byte) = hex {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn not_found() -> Response {

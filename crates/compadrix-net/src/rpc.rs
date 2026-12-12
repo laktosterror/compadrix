@@ -5,7 +5,7 @@ use std::{future::Future, sync::Arc};
 use async_compression::tokio::write::ZstdEncoder;
 use compadrix_core::{
     Identity, StoreHash,
-    wire::{Announcement, MAX_REQUEST_FRAME, NarHeader, Request},
+    wire::{Announcement, MAX_DERIVATION_FRAME, MAX_REQUEST_FRAME, NarHeader, Request},
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::AsyncWriteExt as _;
@@ -30,6 +30,16 @@ pub trait Handler: Send + Sync + 'static {
     /// `from` says its list of published builds changed. Must return
     /// quickly; any follow-up work happens in the background.
     fn notified(&self, from: Identity) -> impl Future<Output = ()> + Send;
+
+    /// The derivation with this `.drv` hash, if a build this member offers
+    /// was made from it and the file is still here.
+    fn derivation(
+        &self,
+        _hash: StoreHash,
+        _from: Identity,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        async { None }
+    }
 
     /// `from` connected to this member. Must return quickly.
     fn connected(&self, _from: Identity) -> impl Future<Output = ()> + Send {
@@ -65,6 +75,13 @@ async fn handle<H: Handler>(
         Request::Notify => {
             handler.notified(member).await;
             frame::write(&mut send, &()).await?;
+        }
+        Request::Derivation { hash } => {
+            let found = handler
+                .derivation(hash, member)
+                .await
+                .filter(|d| d.len() < MAX_DERIVATION_FRAME - 16);
+            frame::write(&mut send, &found).await?;
         }
         Request::Announcements => {
             debug!(?member, "a member asked what this one offers");

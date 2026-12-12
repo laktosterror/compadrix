@@ -153,7 +153,43 @@ $ nix eval --raw .#nixosConfigurations.<host>.pkgs.myapp.outPath
 
 When a machine builds something a member already has under the same name
 and version, its journal says so: `built here although a member has a
-build with the same name and version: the inputs differ`.
+build with the same name and version: the inputs differ`. To find out which
+inputs, ask:
+
+```console
+$ compadrix why myapp
+myapp-1.2 from desktop
+  there  /nix/store/…-myapp-1.2
+  here   /nix/store/…-myapp-1.2
+
+  The two machines build it with a different nixpkgs.
+    rustc  1.80.0 there, 1.81.0 here
+    41 inputs of the same version, built differently
+
+  If the package's flake follows each machine's nixpkgs, drop that line …
+```
+
+It compares what the member's build was made from with what this machine
+uses, and names the cause: another nixpkgs, another commit of the package,
+or a setting that differs. To check before building, give it the
+derivation instead of a name:
+
+```console
+$ compadrix why $(nix eval --raw .#nixosConfigurations.<host>.pkgs.myapp.drvPath)
+```
+
+### When the commit differs: share the slow part
+
+Machines that update at different times are on different commits of a
+package, and no setting makes those builds the same. What can be shared is
+the part that does not change with every commit. A Rust package built with
+[crane](https://crane.dev) is two builds: the compiled dependencies
+(`myapp-deps`), which change only with `Cargo.lock`, and the program
+itself. `publish = [ "myapp" ]` covers both, as it covers every build
+named `myapp-<something>`. A machine on another commit then fetches the
+dependencies and compiles only the last step. The same holds for any
+package split this way, in any language.
+
 
 ## Commands
 
@@ -163,6 +199,7 @@ build with the same name and version: the inputs differ`.
 | `compadrix status --live` | The same, kept up to date until `q` or Ctrl-C, with recent events. |
 | `compadrix identity` | Print this machine's identity. `--lighthouse` for its lighthouse identity. |
 | `compadrix seen` | List machines that are not members but were noticed, each with a line to paste into the configuration. See below. |
+| `compadrix why <name>` | Say why this machine's build of a package differs from the one a member offers: another nixpkgs, another commit, or a setting. Takes a derivation too, to check before building. |
 | `compadrix published` | List what this member shares. Any user may ask; publishing and unpublishing need root. |
 | `compadrix publish <path>…` | Share store paths explicitly, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
@@ -220,9 +257,10 @@ anna-laptop  knocked through vps 2m ago · key checked · compadrix 1.9.0
 | `lighthouse.quota` | 5 GiB | Relayed bytes per source address per day. |
 | `lighthouse.tokenFile` | `null` | Require a shared token from every member. |
 
-Nix remembers "not found" answers from caches for an hour
-(`narinfo-cache-negative-ttl`). If a machine asked for a build before it was
-published, wait or lower that setting.
+Nix remembers for a while that a cache did not have a build. compadrix
+shortens that from an hour to a minute (`narinfo-cache-negative-ttl`), so a
+build published shortly after a machine asked is found at its next rebuild.
+Set the option yourself to choose another value.
 
 ## Updating
 
