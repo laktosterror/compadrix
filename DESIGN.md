@@ -406,7 +406,8 @@ to members and is only shown.
 - Content-addressed derivations, which would remove the need to trust a
   builder for the paths it builds.
 - The nix-darwin module and the macOS build have never been run.
-- mDNS on a real network, and hole punching through real NAT. mDNS does
+- mDNS and hole punching have each been tried on a real network, in one
+  setup, and worked; neither is tested beyond that. mDNS does
   not run over IPv6, so a network without IPv4 needs a lighthouse or
   configured addresses.
 - ACME-issued certificates; lighthouse TLS is tested with a self-signed one.

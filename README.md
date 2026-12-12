@@ -310,11 +310,12 @@ separate build (`compadrix-deps`) that is shared too.
 - The identity strings (`cpx1…`) are public keys and safe to commit. The
   files `identity.key` and `nix-key.secret` are not.
 
-## Not tested outside a VM
+## What is not tested
 
-Hole punching through a real NAT, local discovery on a real network, and
-the nix-darwin module. Certificates are tested against a local test
-authority, not against Let's Encrypt itself.
+The nix-darwin module has never been run. Certificates are tested against a local test
+authority, not against Let's Encrypt itself. Hole punching through a NAT
+and local discovery have each been tried on a real network, in one setup,
+and worked.
 
 ## Areas to explore
 
