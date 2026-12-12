@@ -7,35 +7,28 @@ compile.
 See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
 [HANDOVER.md](HANDOVER.md) for step-by-step installation.
 
-## What it does
+## Features
 
-- **Shares only what you name.** A member publishes the packages listed in
-  `publish`, never what cache.nixos.org already has.
-- **Fetches when Nix asks.** A rebuild that needs a build a member holds
-  downloads it from that member instead of compiling.
-- **Can copy ahead of time.** A machine set to `replicate = "always"`,
-  typically one that is always on, takes a copy of each build as it is
-  published. The build then stays available when its builder is off.
-- **Keeps it tidy.** Only the latest build of a package is copied, and of
-  one package only the highest version on offer. A machine still on an old
-  version does not fill the others with it.
-- **Serves from anyone.** Every member re-shares what it holds, so a build
-  can be fetched from any member that has it. News of a new or withdrawn
-  build travels from member to member, so it also reaches machines that
-  cannot connect to the builder directly.
-- **Works across networks.** Members find each other on the local network
-  by themselves. An optional lighthouse you host lets them connect from
-  anywhere, directly when the networks allow it and relayed otherwise.
-- **Is declarative.** Trusting a member is one line of Nix config: its name
-  and its key.
-- **Is post-quantum.** Signatures are Ed25519 **and** ML-DSA-87; both must
-  verify. Key exchange is X25519MLKEM768 and nothing else.
-- **Never makes a machine depend on the others.** If nobody can supply a
-  build, or a download fails half way, Nix builds it locally as if
-  compadrix were not there. Copies are an extra: a machine keeps what it
-  uses whatever happens to them.
-- **Is power-aware.** A member stays up on mains power. On battery it exits
-  when idle and is woken when needed.
+- **Shares your own Nix builds between your machines**, so a package
+  compiled on one does not have to be compiled on the others.
+- **Shares only what you name.** You list the packages; it never shares what
+  cache.nixos.org already has.
+- **Works as a normal Nix cache.** Nix fetches from it like any binary cache
+  and checks every build it gets.
+- **Can copy ahead of time** on an always-on machine (`replicate =
+  "always"`), so builds stay available when the machine that made them is
+  off.
+- **Keeps only the latest version** of each package, and lets go of copies
+  from machines that have been gone for 30 days.
+- **Finds the other machines by itself**, on the local network or through
+  NAT via an optional lighthouse you host.
+- **Trust is a line of Nix config** per machine; nothing else to manage.
+- **Post-quantum security** for both signatures and encryption.
+- **Never a dependency.** If nobody can supply a build, Nix builds it
+  locally as usual.
+- **Explains cache misses** (`compadrix why`): another nixpkgs, another
+  commit, or a different setting.
+- **Battery-aware** on laptops.
 
 ## Roles
 
