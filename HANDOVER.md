@@ -153,6 +153,17 @@ On machines that only fetch and re-share:
 services.compadrix = { member.enable = true; openFirewall = true; };
 ```
 
+On one machine that is always on, if there is one, keep a copy of every
+build, so builds stay available when their builder is off:
+
+```nix
+services.compadrix = {
+  member.enable = true;
+  replicate = "always";
+  openFirewall = true;
+};
+```
+
 Every name in a machine's `publish` list should appear in that machine's
 `accept` list in the shared file, or nobody will take what it builds.
 
@@ -232,7 +243,7 @@ Then prove one build travels end to end:
 To check in advance that two machines agree on the path:
 
 ```console
-$ nix eval --raw .#myapp.outPath     # must print the same path on both
+$ nix eval --raw .#nixosConfigurations.<host>.pkgs.myapp.outPath   # the same on both
 ```
 
 ## When it does not work
@@ -248,7 +259,7 @@ $ nix eval --raw .#myapp.outPath     # must print the same path on both
 | Lighthouse shows `relay  connected` but `identity  no answer` | The relay is reachable but its identity service did not respond, so the pinned key could not be confirmed and the lighthouse is not used yet. It is asked again automatically. If it persists: the pinned `key` may be wrong (a key that belongs to no running lighthouse gets no answer at all, so compare it with `compadrix identity` on the lighthouse), or the lighthouse runs a different compadrix version. |
 | Lighthouse is behind a reverse proxy and unreachable | Members offer one key exchange only, the standard post-quantum hybrid X25519MLKEM768. A proxy that terminates TLS must support X25519MLKEM768 and connect to the lighthouse over HTTPS; otherwise it must pass TCP through untouched. |
 | Nix builds instead of fetching | The two machines want different store paths (the journal then says `built here although a member has a build with the same name and version`; `compadrix why <name>` names the cause), the name is missing from `publish` or `accept`, or the builder has not built it yet. |
-| It still builds after the builder has built | Nix remembers "not found" answers for an hour (`narinfo-cache-negative-ttl`). Wait, or lower that setting. |
+| It still builds after the builder has built | Nix remembers "not found" answers for a minute (`narinfo-cache-negative-ttl`, which the module sets). Wait a minute and rebuild. |
 | The journal says `could not publish … cannot open connection to remote store` | The Nix daemon turned the `compadrix` user away. The module adds it to `extra-allowed-users`; check that nothing overrides that on a host with a restricted `allowed-users`. |
 | `compadrix published` does not list a build | The path was substituted, not built, on that machine; or its name does not match `publish`. `compadrix publish <path>` shares it explicitly. |
 | A build is not copied to another member unasked | That member was not running or not reachable when the build was published, has `replicate` off (the default) or is on battery with `on-ac`, or does not list the package under `accept` for the builder. It still fetches on demand. |

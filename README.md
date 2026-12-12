@@ -1,4 +1,4 @@
-| `replicate` | `off` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. Set `always` on one machine that is always on. |# compadrix
+# compadrix
 
 A peer-to-peer Nix binary cache for **your own packages**. Machines you trust
 share their builds directly with each other, so only one of them has to
@@ -20,9 +20,9 @@ See [DESIGN.md](DESIGN.md) for how it works and what is tested, and
   one package only the highest version on offer. A machine still on an old
   version does not fill the others with it.
 - **Serves from anyone.** Every member re-shares what it holds, so a build
-  stays available when the machine that made it is off. News of a new or
-  withdrawn build travels from member to member, so it also reaches
-  machines that cannot connect to the builder directly.
+  can be fetched from any member that has it. News of a new or withdrawn
+  build travels from member to member, so it also reaches machines that
+  cannot connect to the builder directly.
 - **Works across networks.** Members find each other on the local network
   by themselves. An optional lighthouse you host lets them connect from
   anywhere, directly when the networks allow it and relayed otherwise.
@@ -190,7 +190,6 @@ named `myapp-<something>`. A machine on another commit then fetches the
 dependencies and compiles only the last step. The same holds for any
 package split this way, in any language.
 
-
 ## Commands
 
 | Command | Purpose |
@@ -243,7 +242,7 @@ anna-laptop  knocked through vps 2m ago · key checked · compadrix 1.9.0
 | `publish` | `[ ]` | Package names this member shares. |
 | `members.<name>.accept` | `[ ]` | Packages accepted when that member built them. `*` is a wildcard. |
 | `members.<name>.addrs` | `[ ]` | Known addresses of a member, such as a forwarded port or a VPN address. |
-| `replicate` | `on-ac` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. |
+| `replicate` | `off` | Copy other members' latest builds ahead of time: `off`, `on-ac` or `always`. Set `always` on one machine that is always on. |
 | `replicateOnly` | `[ ]` | Package names to copy; empty copies everything accepted. |
 | `keepCopiesDays` | `30` | Days a member's builds are kept as copies after it was last seen. `null` for no limit. |
 | `keepGenerations` | `null` | Publish only the newest N builds per package. |
@@ -310,12 +309,14 @@ separate build (`compadrix-deps`) that is shared too.
 - The identity strings (`cpx1…`) are public keys and safe to commit. The
   files `identity.key` and `nix-key.secret` are not.
 
-## Tested on real networks
+## How far it has been tested
+
+Everything is covered by automated tests in virtual machines. Beyond that:
 
 | What | Status |
 |---|---|
-| Hole punching through a NAT | Works. |
-| Local discovery (mDNS) | Works. |
+| Hole punching through a NAT | Works on a real network. |
+| Local discovery (mDNS) | Works on a real network. |
 | Lighthouse certificates | Tested against a local test authority only, not Let's Encrypt. |
 | nix-darwin module | Never run. |
 
@@ -335,7 +336,8 @@ separate build (`compadrix-deps`) that is shared too.
 $ nix develop
 $ cargo test --workspace
 $ cargo clippy --all-targets
-$ nix flake check        # tests, clippy and two NixOS VM tests
+$ nix flake check        # tests, clippy and five NixOS VM tests
+$ nix build .#chaos.x86_64-linux -L   # tries to break seven machines on purpose
 ```
 
 | Crate | Contents |

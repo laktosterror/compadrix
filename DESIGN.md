@@ -182,9 +182,10 @@ A member remembers the newest manifest of each builder on disk and never
 adopts an older one, whoever delivers it.
 
 Two delays follow from this. A running member sees a new publication within
-30 seconds. And Nix itself remembers "not found" answers from a cache for an
-hour by default (`narinfo-cache-negative-ttl`), so a path asked for before it
-was published is not asked for again until that expires.
+30 seconds. And Nix itself remembers "not found" answers from a cache
+(`narinfo-cache-negative-ttl`, an hour by default), so a path asked for
+before it was published is not asked for again until that expires. The
+module lowers this to a minute.
 
 ## Re-sharing
 
@@ -365,6 +366,8 @@ to members and is only shown.
 | `compadrix publish <path>…` | Publish store paths, whatever their name. |
 | `compadrix unpublish <path-or-name>…` | Stop sharing a build, or every build of a package. |
 | `compadrix published` | List the builds this member publishes. |
+| `compadrix seen` | List machines that are not members but were noticed, with a line to paste. |
+| `compadrix why <name>` | Say why this machine's build of a package differs from a member's. |
 | `compadrix daemon`, `init`, `hook` | Run by the NixOS module. |
 
 ## What a participant can do
@@ -400,6 +403,15 @@ to members and is only shown.
   build still arrives: that member connects to the others afresh, and an
   announcement that could not be delivered is tried again for a minute;
   after that the builder waits, and tells the member when it connects.
+- A VM test with five members, two of which build the same package:
+  copies, expiry after `keepCopiesDays`, and a member that builds locally
+  when the others stop answering.
+- VM tests of the lighthouse with an ACME certificate from a local test
+  authority, and of the lighthouse container image.
+- A chaos scenario with seven machines (with and without a lighthouse or
+  mDNS, and on compadrix 1.8.2 and 1.7.1) that partitions, kills, corrupts
+  state and sends garbage. It is run by hand: `nix build .#chaos.x86_64-linux`.
+- On real networks: hole punching through a NAT and local discovery work.
 
 ## Not built or not tested
 
@@ -408,5 +420,6 @@ to members and is only shown.
 - The nix-darwin module and the macOS build have never been run.
 - mDNS does not run over IPv6, so a network without IPv4 needs a
   lighthouse or configured addresses.
-- ACME-issued certificates; lighthouse TLS is tested with a self-signed one.
+- Certificates from Let's Encrypt itself; ACME is tested against a local
+  test authority.
 - The udev rule that starts a member when power is connected.
